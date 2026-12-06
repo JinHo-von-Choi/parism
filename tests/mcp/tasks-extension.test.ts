@@ -383,4 +383,50 @@ describe("2025-era 연결", () => {
       await clientSide.close();
     }
   });
+
+  it("2025-era 인스턴스는 2026 판본을 실은 봉투로도 핸들을 내지 않는다", async () => {
+    const server = createServer(config() as never, createRegistry(), { era: "legacy" });
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    const inbox: WireMessage[] = [];
+    clientSide.onmessage = message => { inbox.push(message as WireMessage); };
+    await Promise.all([server.connect(serverSide), clientSide.start()]);
+
+    async function ask(method: string, params: Record<string, unknown>): Promise<RpcResponse> {
+      const id = nextId++;
+      await clientSide.send({ jsonrpc: "2.0", id, method, params });
+      const deadline = Date.now() + 10_000;
+      for (;;) {
+        const hit = inbox.find(m => m.id === id);
+        if (hit !== undefined) return hit;
+        if (Date.now() > deadline) throw new Error(`no response for ${method}`);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    }
+
+    try {
+      const init = await ask("initialize", {
+        protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "legacy", version: "1" },
+      });
+      expect(init.result?.protocolVersion).toBeDefined();
+      await clientSide.send({ jsonrpc: "2.0", method: "notifications/initialized" });
+
+      const spoofed = await ask("tools/call", {
+        name:      "run",
+        arguments: {
+          command: `curl -s http://127.0.0.1:${port}/slow`,
+          cwd:     dir,
+          mode:    "task",
+          options: { contract_version: "next" },
+        },
+        _meta: envelope(true, "2026-07-28"),
+      });
+      expect(spoofed.result?.taskId).toBeUndefined();
+      expect(textOf(spoofed.result)).toContain("task_id");
+
+      const got = await ask("tasks/get", { taskId: "task_unknown", _meta: envelope(true, "2026-07-28") });
+      expect(got.error?.code).toBe(-32021);
+    } finally {
+      await clientSide.close();
+    }
+  });
 });

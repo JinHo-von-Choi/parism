@@ -127,6 +127,8 @@ A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut a
 - A service is ready when `ready_port` opens or `ready_pattern` appears, and is stopped when `lease_ms` (at most 5 minutes) runs out.
 - A `persist` service writes its output to a log file and deletes it when the lease ends. It is refused while output redaction is on, unless the host config sets `tasks.allow_persistent_raw_logs`.
 - Up to `tasks.max_concurrency` (default 2) run at once. When all slots are taken, the start fails with `task_slots_full`.
+- A client that declares the MCP Tasks extension (`io.modelcontextprotocol/tasks`) in its per-request capabilities gets a task handle (`resultType: "task"`, `taskId`) from `mode: "task"` instead of the `{ task: ... }` envelope. Read status and the final result (`result`) with `tasks/get`, and stop it with `tasks/cancel`. Handles are only issued on a 2026-07-28 connection.
+- A client that does not declare the extension keeps the envelope, and `tasks/*` is refused with `-32021` naming the required capability. A service id (`svc_…`) is not accepted by `tasks/*`, so read it with `run({ task_id })`. The `tasks/get` result is trimmed to fit `mcp.max_response_bytes`; when the cap leaves no room for a result the response carries the status only, so read the result with `run({ task_id })`.
 
 ## Failures
 

@@ -26,8 +26,8 @@ async function startMcpServer(): Promise<void> {
     process.stderr.write(`[parism] output redaction enabled (${validatedCount} patterns: stdout, stderr, parsed results, kept results)\n`);
   }
 
-  /** 연결마다 서버를 하나씩 만든다.연결을 여는 교환이 이 연결의 프로토콜 시대를 정한다. */
-  await serveStdio(() => createServer(config, registry));
+  /** 연결마다 서버를 하나씩 만든다. 연결을 여는 교환이 이 연결의 프로토콜 시대를 정하고, 그 시대를 팩토리가 받는다. */
+  await serveStdio((ctx) => createServer(config, registry, { era: ctx.era }));
 }
 
 async function startCli(): Promise<void> {

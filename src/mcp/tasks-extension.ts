@@ -37,6 +37,8 @@ export interface TasksExtensionOptions {
   finishedTtlMs: number;
   /** 이 서버의 응답 상한(바이트). 없으면 상한을 적용하지 않는다. */
   maxResponseBytes: number | undefined;
+  /** 이 인스턴스가 2026-07-28 연결인지. 2025-era 인스턴스에서는 확장을 켜지 않는다. */
+  enabled: boolean;
   /** 태스크 결과 봉투를 그 요청의 tools/call 결과로 바꾸는 함수. maxBytes는 이 결과에 쓸 수 있는 상한이다. */
   toResult:      (envelope: ResponseEnvelope, maxBytes: number | undefined) => CallToolResult;
 }
@@ -81,8 +83,10 @@ export class TasksExtension {
    * 능력은 요청마다 실리는 값이라 세션 상태를 보지 않는다.
    * 2025-era 연결은 봉투를 검사하지 않고 봉투가 없어도 요청을 받으므로, 봉투의 프로토콜 판본이
    * 2025 판본이면 선언이 있어도 확장을 켜지 않는다. 이 확장은 2025-11-25에 정의되어 있지 않다.
+   * 진입 계층이 2025-era로 정한 인스턴스는 봉투에 2026 판본을 실어 보내도 켜지지 않는다.
    */
   declares(ctx: ServerContext | undefined): boolean {
+    if (!this.opts.enabled) return false;
     const envelope = ctx?.mcpReq.envelope as Record<string, unknown> | undefined;
     if (envelope === undefined) return false;
     const revision = envelope[PROTOCOL_VERSION_META_KEY];
@@ -108,7 +112,8 @@ export class TasksExtension {
 
   /** 서버 능력과 tasks/get·tasks/update·tasks/cancel 핸들러를 등록한다. */
   register(server: McpServer): void {
-    server.server.registerCapabilities({ extensions: { [TASKS_EXTENSION_ID]: {} } });
+    /** 2025-era 인스턴스는 이 확장을 광고하지 않는다. tasks/* 는 필요한 능력을 알리며 거절한다. */
+    if (this.opts.enabled) server.server.registerCapabilities({ extensions: { [TASKS_EXTENSION_ID]: {} } });
 
     const params = z.object({ taskId: z.string() });
     const result = z.record(z.string(), z.unknown());

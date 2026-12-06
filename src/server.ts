@@ -328,7 +328,16 @@ function expandCoreRun(input: Record<string, unknown>): { ok: true; value: Parti
  * MCP 서버를 만든다. mcp.surface가 core면 run, query_result, describe 세 도구를,
  * full이면 이전 판의 아홉 도구(run, task, query_result, compare_results, fetch_result, explain_result, run_paged, describe, dry_run)를 등록한다.
  */
-export function createServer(config: PrismConfig, registry: ParserRegistry): McpServer {
+/** createServer에 넘기는 연결 정보. */
+export interface CreateServerOptions {
+  /**
+   * 이 인스턴스가 서비스할 프로토콜 시대. 진입 계층(serveStdio, createMcpHandler)이 정한다.
+   * 기본값은 modern(2026-07-28)이다.
+   */
+  era?: "legacy" | "modern";
+}
+
+export function createServer(config: PrismConfig, registry: ParserRegistry, options: CreateServerOptions = {}): McpServer {
   const engine    = new ParismEngine(config, registry);
   const surface   = (config.mcp ?? DEFAULT_MCP).surface;
   const maxResponse = (config.mcp ?? DEFAULT_MCP).max_response_bytes ?? DEFAULT_MCP.max_response_bytes;
@@ -350,6 +359,7 @@ export function createServer(config: PrismConfig, registry: ParserRegistry): Mcp
     runningTtlMs:     (config.tasks ?? DEFAULT_TASKS).timeout_ms,
     finishedTtlMs:    DEFAULT_TASK_RETENTION.finishedTtlMs,
     maxResponseBytes: maxResponse,
+    enabled:          (options.era ?? "modern") === "modern",
     toResult:         (envelope, budget) => makeResponder(budget).replyEnvelope(envelope),
   });
   tasks.register(server);
