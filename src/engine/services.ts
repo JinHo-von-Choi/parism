@@ -15,7 +15,7 @@
 
 import { spawn, type ChildProcess }                  from "node:child_process";
 import { randomBytes }                               from "node:crypto";
-import { closeSync, mkdirSync, openSync, readSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, fstatSync, mkdirSync, openSync, readdirSync, readSync, unlinkSync } from "node:fs";
 import net                                           from "node:net";
 import path                                          from "node:path";
 import type { PrismConfig }                          from "../config/loader.js";
@@ -37,6 +37,8 @@ const TERM_GRACE_MS = 2_000;
 const TAIL_BYTES = 4_096;
 /** 끝난 서비스의 상태를 보관하는 시간(ms) */
 const FINISHED_TTL_MS = 600_000;
+/** 남은 persist 로그를 정리할 때 지켜야 할 최소 나이(ms). 다른 서버 인스턴스의 살아 있는 로그는 지우지 않는다. */
+const LOG_ORPHAN_MIN_AGE_MS = 3_600_000;
 
 export interface ServiceOptions {
   /** 출력(표준 출력과 표준 오류)에 이 정규식이 나오면 준비로 본다 */
@@ -102,16 +104,16 @@ function portOpen(port: number): Promise<boolean> {
   return attempt("127.0.0.1").then(ok => ok || attempt("::1"));
 }
 
-/** 파일 끝의 maxBytes를 읽는다 */
+/** 파일 끝의 maxBytes를 읽는다. 같은 fd로 크기를 재고 실제로 읽은 바이트만 돌려준다. */
 function readTail(file: string, maxBytes: number): string {
   let fd: number | undefined;
   try {
-    const size  = statSync(file).size;
+    fd = openSync(file, "r");
+    const size  = fstatSync(fd).size;
     const start = Math.max(0, size - maxBytes);
     const buf   = Buffer.alloc(size - start);
-    fd = openSync(file, "r");
-    readSync(fd, buf, 0, buf.length, start);
-    return buf.toString("utf8");
+    const read  = readSync(fd, buf, 0, buf.length, start);
+    return buf.subarray(0, read).toString("utf8");
   } catch {
     return "";
   } finally {
@@ -145,6 +147,7 @@ export class ServiceManager {
   /** 서비스를 띄우고 준비되거나 끝나거나 준비 대기 시간이 지날 때까지 기다린다 */
   async start(meta: { cmd: string; args: string[]; cwd: string; env?: Record<string, string> }, config: PrismConfig, opts: ServiceOptions): Promise<ServiceStart> {
     this.prune();
+    this.pruneLogDir();
     if (this.running >= this.limits.maxConcurrency) {
       return { ok: false, reason: "service_slots_full", message: `${this.running} service(s) are running and the limit is ${this.limits.maxConcurrency}; stop one with task(action='cancel')` };
     }
@@ -407,6 +410,34 @@ export class ServiceManager {
       if (e.finishedAt === undefined || now - e.finishedAt <= FINISHED_TTL_MS) continue;
       this.deleteLog(e);
       this.entries.delete(id);
+    }
+  }
+
+  /**
+   * 남은 persist 로그를 지운다. 서버가 끝난 뒤 감시 프로세스가 지우지만,
+   * 감시 프로세스 없이 끝난 로그(서버 강제 종료 등)는 여기서 정리한다.
+   * 보존 시간보다 오래된 로그만 지운다.
+   */
+  private pruneLogDir(): void {
+    const cutoff = Date.now() - Math.max(this.limits.logRetentionMs, LOG_ORPHAN_MIN_AGE_MS);
+    let files: string[];
+    try {
+      files = readdirSync(this.limits.logDir);
+    } catch {
+      return;
+    }
+    for (const file of files) {
+      if (!file.endsWith(".log")) continue;
+      const full = path.join(this.limits.logDir, file);
+      let fd: number | undefined;
+      try {
+        fd = openSync(full, "r");
+        if (fstatSync(fd).mtimeMs < cutoff) unlinkSync(full);
+      } catch {
+        /** 이미 없거나 읽을 수 없다. */
+      } finally {
+        if (fd !== undefined) closeSync(fd);
+      }
     }
   }
 }

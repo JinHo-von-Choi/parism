@@ -137,10 +137,13 @@ export function registerRunTask(
   store:       BridgedTaskStore,
   inputSchema: ZodRawShape,
   render:      (envelope: ResponseEnvelope) => string,
-  options:     { settleIntervalMs?: number } = {},
+  options:     { settleIntervalMs?: number; fitResult?: (result: CallToolResult) => CallToolResult } = {},
 ): void {
   const settleInterval = options.settleIntervalMs ?? 250;
-  const toResult = (envelope: ResponseEnvelope): CallToolResult => ({ content: [{ type: "text", text: render(envelope) }] });
+  const toResult = (envelope: ResponseEnvelope): CallToolResult => {
+    const result: CallToolResult = { content: [{ type: "text", text: render(envelope) }] };
+    return options.fitResult ? options.fitResult(result) : result;
+  };
 
   server.experimental.tasks.registerToolTask(
     "run_task",

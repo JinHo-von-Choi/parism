@@ -27,7 +27,7 @@ run({ "command": "ls -la src | grep engine" })
 
 - 61 commands have parsers, and you can add your own.
 - `grep`, `head`, `tail`, `wc`, `sort`, `uniq` and `cut` after a pipe run inside Parism, on the parsed rows.
-- When parsing succeeds, `raw` is left out. The same 202-entry `ls -la` goes from 5,448 tokens of raw text to 2,061.
+- When parsing succeeds, `raw` is left out. Measured on a 202-entry `ls -la` (`node experiments/token-cost.mjs --entries=202`, tokenizer `parism/approx`): raw text 5,094 tokens, default response 3,363 tokens (first 50 rows plus a `result_id`), full parse 12,517 tokens, full parse with a two-field `select` 2,883 tokens, a 10-row `query_result` 383 tokens. The saving comes from the preview and the projection, not from parsing.
 - Secret redaction, a command allowlist and path limits apply before and after each run.
 
 ## Install
@@ -97,7 +97,7 @@ Assignments before a command (`CI=1 npm test`, `env CFLAGS=-O0 make`) accept onl
 
 With more than 100 rows and no `limit`, the first 50 rows come back with a `result_id`. Read the rest with `query_result({ result_id, where, select, limit })`. Results are kept for 300 seconds.
 
-A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut at a line boundary, with a pointer to `options.page` for the rest. The bound applies to the `run` envelope only. A parsed result that alone exceeds it is returned uncut, and task lookups and `query_result` responses do not go through it. The wire response carries the same content in both `content` and `structuredContent`.
+A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut at a line boundary, with a pointer to `options.page` for the rest. The bound applies to the **serialized response as a whole**, because the wire response carries the same content in both `content` and `structuredContent`. When it is over, `structuredContent` is dropped and the text is kept; when the text alone is over, the reply is a parseable `response_too_large` error envelope. The bound applies to `run`, `task`, `query_result` and the full-surface result reads.
 
 ### Tests, builds, linters
 
@@ -220,7 +220,7 @@ The verdict is one of `ok`, `missing`, `failed`, `stale` (changed after the run)
 | `output.include_raw` | `false` | Keep `raw` even when parsing succeeded |
 | `output.auto_retain_rows`, `output.preview_rows` | 100, 50 | Large-result preview |
 | `mcp.surface` | `core` | `full` gives the 2.x tools |
-| `mcp.max_response_bytes` | 40000 | Upper bound of the `run` envelope. Task lookups and `query_result` are not bounded by it |
+| `mcp.max_response_bytes` | 40000 | Upper bound of the serialized response. When over, `structuredContent` is dropped; when the text alone is over, a `response_too_large` error envelope |
 | `tasks.max_concurrency`, `tasks.timeout_ms` | 2, 600000 | Tasks |
 | `receipts.enabled` | `false` | Run receipts |
 | `stats.enabled` | `true` | Usage stats for `parism stats` |

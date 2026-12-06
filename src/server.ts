@@ -51,18 +51,76 @@ function isToolError(result: { ok?: boolean; failure?: { kind: string } }): bool
   return result.ok === false && result.failure !== undefined && result.failure.kind !== "parse";
 }
 
-/** 텍스트와 구조화 결과를 함께 돌려준다. 클라이언트가 구조화 결과를 읽지 못하면 텍스트를 쓴다. */
-function reply(text: string, structured: unknown, isError = false): CallToolResult {
-  return {
-    content: [{ type: "text" as const, text }],
-    ...(structured !== null && typeof structured === "object" && !Array.isArray(structured) && { structuredContent: structured as Record<string, unknown> }),
-    ...(isError && { isError: true }),
-  };
+/** 직렬화한 응답의 UTF-8 바이트 수. 상한은 이 값에 걸린다. */
+function replyBytes(result: CallToolResult): number {
+  return Buffer.byteLength(JSON.stringify(result), "utf8");
 }
 
-function replyEnvelope(envelope: ResponseEnvelope, maxBytes?: number): CallToolResult {
-  const fitted = maxBytes === undefined ? envelope : fitForClient(envelope, maxBytes);
-  return reply(withCwdBanner(fitted.cwd, fitted), fitted, isToolError(fitted));
+/**
+ * 응답을 `mcp.max_response_bytes` 안에 들어오게 한다. 상한은 **직렬화한 응답 전체**에 걸린다 —
+ * 전송 응답은 같은 내용을 `content`와 `structuredContent`에 함께 싣기 때문이다.
+ *
+ * 줄이는 순서:
+ *   1. `structuredContent`를 뺀다. 텍스트가 기존 클라이언트의 호환 경로다.
+ *   2. 그래도 넘으면 파싱 가능한 오류 봉투로 바꾼다. JSON을 중간에서 자르지 않는다 —
+ *      자르면 클라이언트가 파싱할 수 없다.
+ *
+ * 적용 경로: `run`, `task`, 실험적 `tasks/result`, `query_result`, full 표면의 결과 조회.
+ */
+export function fitReply(result: CallToolResult, maxBytes: number | undefined): CallToolResult {
+  if (maxBytes === undefined) return result;
+  const total = replyBytes(result);
+  if (total <= maxBytes) return result;
+
+  const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+  const textOnly: CallToolResult = {
+    content: [{ type: "text", text }],
+    ...(result.isError === true && { isError: true }),
+  };
+  if (replyBytes(textOnly) <= maxBytes) return textOnly;
+
+  /** 오류 봉투도 상한 안에 들어가야 한다. 긴 것부터 짧은 것까지 시도하고, 모두 넘으면 가장 짧은 것을 쓴다. */
+  const bodies = [
+    {
+      ok:      false,
+      failure: { kind: "config", reason: "response_too_large", message: `the response is ${total} bytes, over mcp.max_response_bytes ${maxBytes}` },
+      _hint:   "narrow the command (where, select, limit, head, grep), read it in pages (options.page), or raise mcp.max_response_bytes",
+    },
+    {
+      ok:      false,
+      failure: { kind: "config", reason: "response_too_large" },
+      _hint:   "narrow the command or raise mcp.max_response_bytes",
+    },
+    { ok: false, failure: { kind: "config", reason: "response_too_large" } },
+  ];
+  let last: CallToolResult | undefined;
+  for (const body of bodies) {
+    last = { content: [{ type: "text", text: JSON.stringify(body) }], isError: true };
+    if (replyBytes(last) <= maxBytes) return last;
+  }
+  return last!;
+}
+
+/**
+ * 서버 하나가 쓰는 응답 조립기. 상한을 서버마다 따로 갖는다 — 한 프로세스에 서버가 둘이어도 서로 영향이 없다.
+ */
+function makeResponder(maxBytes: number | undefined): {
+  reply:         (text: string, structured: unknown, isError?: boolean) => CallToolResult;
+  replyEnvelope: (envelope: ResponseEnvelope) => CallToolResult;
+} {
+  const reply = (text: string, structured: unknown, isError = false): CallToolResult => {
+    const result: CallToolResult = {
+      content: [{ type: "text" as const, text }],
+      ...(structured !== null && typeof structured === "object" && !Array.isArray(structured) && { structuredContent: structured as Record<string, unknown> }),
+      ...(isError && { isError: true }),
+    };
+    return fitReply(result, maxBytes);
+  };
+  const replyEnvelope = (envelope: ResponseEnvelope): CallToolResult => {
+    const fitted = maxBytes === undefined ? envelope : fitForClient(envelope, maxBytes);
+    return reply(withCwdBanner(fitted.cwd, fitted), fitted, isToolError(fitted));
+  };
+  return { reply, replyEnvelope };
 }
 
 /** 앞에서부터 maxBytes(UTF-8) 안에 드는 완전한 줄까지 남긴다. 한 줄도 들지 않으면 빈 문자열이다. */
@@ -285,6 +343,8 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
   const engine    = new ParismEngine(config, registry);
   const surface   = (config.mcp ?? DEFAULT_MCP).surface;
   const maxResponse = (config.mcp ?? DEFAULT_MCP).max_response_bytes ?? DEFAULT_MCP.max_response_bytes;
+  /** 이 서버의 응답 조립기. 상한은 직렬화한 응답 전체에 걸린다. */
+  const { reply, replyEnvelope } = makeResponder(maxResponse);
   /**
    * 태스크 확장은 tasks.mcp_extension이 켜져 있고 호출자가 어댑터 모듈을 넘겼을 때만 붙는다.
    * 어댑터는 MCP SDK의 experimental API를 쓰므로 필요할 때만 불러오게 호출자가 넘긴다(loadTaskExtension).
@@ -306,7 +366,9 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
   );
 
   if (extension) {
-    extension.module.registerRunTask(server, engine, extension.parts.taskStore, commandShape(), envelope => withCwdBanner(envelope.cwd, envelope));
+    extension.module.registerRunTask(server, engine, extension.parts.taskStore, commandShape(), envelope => withCwdBanner(envelope.cwd, envelope), {
+      fitResult: result => fitReply(result, maxResponse),
+    });
   }
 
   /** 태스크·서비스 조회 결과 */
@@ -326,7 +388,7 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
       return reply(JSON.stringify(body), body, true);
     }
     if (input.page !== undefined) {
-      return replyEnvelope(await engine.runPaged(cmd, { ...opts, page: input.page, ...(input.page_size !== undefined && { page_size: input.page_size }) }), maxResponse);
+      return replyEnvelope(await engine.runPaged(cmd, { ...opts, page: input.page, ...(input.page_size !== undefined && { page_size: input.page_size }) }));
     }
     if (input.mode === "task" || input.mode === "service") {
       const started = input.mode === "task"
@@ -338,10 +400,10 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
             ...(input.lease_ms !== undefined && { lease_ms: input.lease_ms }),
             ...(input.persist !== undefined && { persist: input.persist }),
           });
-      if (!started.started) return replyEnvelope(started.envelope, maxResponse);
+      if (!started.started) return replyEnvelope(started.envelope);
       return reply(withCwdBanner(started.task.cwd, { task: started.task }), { task: started.task });
     }
-    return replyEnvelope(await engine.run(cmd, opts), maxResponse);
+    return replyEnvelope(await engine.run(cmd, opts));
   };
 
   const runDescription =
@@ -431,12 +493,13 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
     return reply(JSON.stringify(r), r);
   });
 
-  if (surface === "full") registerLegacyTools(server, engine, config);
+  if (surface === "full") registerLegacyTools(server, engine, config, maxResponse);
   return server;
 }
 
 /** full 표면에만 있는 이전 판의 도구 */
-function registerLegacyTools(server: McpServer, engine: ParismEngine, config: PrismConfig): void {
+function registerLegacyTools(server: McpServer, engine: ParismEngine, config: PrismConfig, maxResponse: number | undefined): void {
+  const { reply, replyEnvelope } = makeResponder(maxResponse);
   server.registerTool("task", {
     description: "Read or cancel a task or service started by run(mode='task' or 'service'). Pass wait_ms with status instead of polling.",
     inputSchema: {

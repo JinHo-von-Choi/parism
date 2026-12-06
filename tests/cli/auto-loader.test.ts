@@ -2,12 +2,12 @@ import { describe, it, expect, afterEach, vi } from "vitest";
 import { loadExternalParsers, externalParserOptions } from "../../src/cli/auto-loader.js";
 import { ParserRegistry } from "../../src/parsers/registry.js";
 import { packDigest } from "../../src/parsers/external/digest.js";
-import { mkdirSync, writeFileSync, existsSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 describe("loadExternalParsers()", () => {
-  const testDir = join(tmpdir(), `parism-autoloader-${Date.now()}`);
+  const testDir = mkdtempSync(join(tmpdir(), "parism-autoloader-"));
 
   afterEach(() => {
     if (existsSync(testDir)) rmSync(testDir, { recursive: true });

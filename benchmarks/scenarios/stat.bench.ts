@@ -1,4 +1,3 @@
-import { parseStat }  from "../../src/parsers/fs/stat.js";
 import type { Scenario, ExtractionResult } from "../types.js";
 
 /**
@@ -43,7 +42,6 @@ function extractRawStatMacos(raw: string): ExtractionResult {
     // (actually the BSD stat -s / -f format is different — this simulates naive failure)
     // A parser written for Linux stat will fail completely on macOS format
     const sizeMatch = raw.match(/Size:\s*(\d+)/);     // won't match
-    const permMatch = raw.match(/Access:\s*\(\d+\/([^)]+)\)/);  // won't match
 
     if (!sizeMatch) {
       return {

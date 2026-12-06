@@ -5,6 +5,12 @@ import { tmpdir, homedir } from "node:os";
 import path from "node:path";
 import { loadConfig, loadConfigMultiLayer, DEFAULT_CONFIG } from "../../src/config/loader.js";
 
+/** 시험용 임시 파일 경로. 예측 가능한 /tmp 이름 대신 mkdtemp 디렉터리 안에 만든다. */
+const TMP_ROOT = mkdtempSync(path.join(tmpdir(), "parism-loader-"));
+function tmpFile(name: string): string {
+  return path.join(TMP_ROOT, `${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+}
+
 /** 임시 디렉터리에 prism.config.json을 만들고 파일 경로를 반환한다. */
 function tmpConfig(obj: unknown): string {
   const dir  = mkdtempSync(path.join(tmpdir(), "parism-cfg-"));
@@ -29,7 +35,7 @@ describe("loadConfig()", () => {
   });
 
   it("JSON 파싱 실패 시 기본 설정을 반환한다", async () => {
-    const configPath = `/tmp/prism-config-invalid-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-invalid");
     await writeFile(configPath, "{ invalid json }", "utf-8");
     try {
       const cfg = await loadConfig(configPath);
@@ -44,7 +50,7 @@ describe("loadConfig()", () => {
   });
 
   it("allowed_paths가 빈 배열로 명시되면 console.warn을 호출한다", async () => {
-    const configPath = `/tmp/prism-config-empty-paths-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-empty-paths");
     const body       = { guard: { allowed_paths: [] } };
     await writeFile(configPath, JSON.stringify(body), "utf-8");
 
@@ -66,7 +72,7 @@ describe("loadConfig()", () => {
   });
 
   it("allowed_paths가 설정되면 console.warn을 호출하지 않는다", async () => {
-    const configPath = `/tmp/prism-config-warn-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-warn");
     const body       = { guard: { allowed_paths: ["/home"] } };
     await writeFile(configPath, JSON.stringify(body), "utf-8");
 
@@ -81,7 +87,7 @@ describe("loadConfig()", () => {
   });
 
   it("부분 command_arg_restrictions override 시 기본 제한을 유지한다", async () => {
-    const configPath = `/tmp/prism-config-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config");
     const body       = {
       guard: {
         command_arg_restrictions: {
@@ -110,7 +116,7 @@ describe("loadConfig() guard.secrets", () => {
   });
 
   it("secrets.env_patterns만 있을 때 경고 없이 그대로 사용한다", async () => {
-    const configPath = `/tmp/prism-config-new-only-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-new-only");
     const patterns   = ["NEW_TOKEN", "NEW_SECRET"];
     await writeFile(configPath, JSON.stringify({ guard: { secrets: { env_patterns: patterns } } }), "utf-8");
 
@@ -126,7 +132,7 @@ describe("loadConfig() guard.secrets", () => {
   });
 
   it("제거된 env_secret_patterns 키는 경고하고 무시한다", async () => {
-    const configPath = `/tmp/prism-config-removed-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-removed");
     await writeFile(configPath, JSON.stringify({ guard: { env_secret_patterns: ["LEGACY_TOKEN"] } }), "utf-8");
 
     const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -142,7 +148,7 @@ describe("loadConfig() guard.secrets", () => {
   });
 
   it("둘 다 없으면 기본값이 적용되고 경고가 발생하지 않는다", async () => {
-    const configPath = `/tmp/prism-config-neither-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-neither");
     await writeFile(configPath, JSON.stringify({ guard: { timeout_ms: 5000 } }), "utf-8");
 
     const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
@@ -168,7 +174,7 @@ describe("loadConfigMultiLayer() — envToConfig 격리", () => {
   });
 
   it("환경변수 미설정 시 project config의 allowed_commands가 보존된다", async () => {
-    const projectPath = `/tmp/prism-multilayer-${Date.now()}.json`;
+    const projectPath = tmpFile("prism-multilayer");
     const globalPath  = tmpConfig({ trust_project_config: true });
     const body = { guard: { allowed_commands: ["ls", "git", "cat"] } };
     await writeFile(projectPath, JSON.stringify(body), "utf-8");
@@ -187,7 +193,7 @@ describe("loadConfigMultiLayer() — envToConfig 격리", () => {
   });
 
   it("환경변수 미설정 시 project config의 allowed_paths가 보존된다", async () => {
-    const projectPath = `/tmp/prism-multilayer-paths-${Date.now()}.json`;
+    const projectPath = tmpFile("prism-multilayer-paths");
     const globalPath  = tmpConfig({ trust_project_config: true });
     const body = { guard: { allowed_paths: ["/home/user", "/tmp"] } };
     await writeFile(projectPath, JSON.stringify(body), "utf-8");
@@ -206,7 +212,7 @@ describe("loadConfigMultiLayer() — envToConfig 격리", () => {
   });
 
   it("PARISM_ALLOWED_COMMANDS 설정 시 해당 필드만 덮어쓴다", async () => {
-    const projectPath = `/tmp/prism-multilayer-env-${Date.now()}.json`;
+    const projectPath = tmpFile("prism-multilayer-env");
     const globalPath  = tmpConfig({ trust_project_config: true });
     const body = {
       guard: {
@@ -275,7 +281,7 @@ describe("telemetry 설정 배선", () => {
   });
 
   it("설정 파일의 telemetry.enabled=true가 loadConfig 결과에 반영된다", async () => {
-    const configPath = `/tmp/prism-config-telemetry-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-telemetry");
     const body        = { telemetry: { enabled: true } };
     await writeFile(configPath, JSON.stringify(body), "utf-8");
 
@@ -288,7 +294,7 @@ describe("telemetry 설정 배선", () => {
   });
 
   it("설정 파일에 telemetry가 없으면 기본값(false)을 유지한다", async () => {
-    const configPath = `/tmp/prism-config-telemetry-default-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-telemetry-default");
     const body        = { guard: { timeout_ms: 3000 } };
     await writeFile(configPath, JSON.stringify(body), "utf-8");
 
@@ -301,7 +307,7 @@ describe("telemetry 설정 배선", () => {
   });
 
   it("JSON 파싱 실패 시 stderr에 경고를 출력한다", async () => {
-    const configPath = `/tmp/prism-config-invalid-warn-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-invalid-warn");
     await writeFile(configPath, "{ invalid json }", "utf-8");
 
     const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);

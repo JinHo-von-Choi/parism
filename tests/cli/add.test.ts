@@ -1,11 +1,11 @@
 import { describe, it, expect, afterEach } from "vitest";
 import { addParserPack } from "../../src/cli/add.js";
-import { mkdirSync, writeFileSync, existsSync, rmSync, readFileSync, symlinkSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync, existsSync, rmSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 
 describe("addParserPack()", () => {
-  const testDir   = join(tmpdir(), `parism-add-${Date.now()}`);
+  const testDir   = mkdtempSync(join(tmpdir(), "parism-add-"));
   const sourceDir = join(testDir, "source");
   const homeDir   = join(testDir, "home");
 

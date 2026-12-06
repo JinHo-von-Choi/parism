@@ -27,7 +27,7 @@ run({ "command": "ls -la src | grep engine" })
 
 - 61개 명령에 파서가 있고, 직접 만든 파서를 더할 수 있습니다.
 - 파이프 뒤의 `grep`, `head`, `tail`, `wc`, `sort`, `uniq`, `cut`은 Parism이 파싱된 행에 적용합니다.
-- 파싱에 성공하면 `raw`는 비웁니다. 같은 202개 항목의 `ls -la`가 원문 5,448토큰에서 2,061토큰이 됩니다.
+- 파싱에 성공하면 `raw`는 비웁니다. 202개 항목 `ls -la` 실측(`node experiments/token-cost.mjs --entries=202`, 토크나이저 `parism/approx`): 원문 5,094토큰, 기본 응답 3,363토큰(앞 50행 미리보기 + `result_id`), 전체 파싱 12,517토큰, `select` 2필드 2,883토큰, `query_result` 10행 383토큰. 절감은 파싱이 아니라 미리보기와 투영에서 나옵니다.
 - 비밀값 가리기, 명령 허용 목록, 경로 제한을 실행 전후에 적용합니다.
 
 ## 설치
@@ -97,7 +97,7 @@ Node.js 20 이상이 필요합니다.
 
 행이 100개를 넘고 `limit`이 없으면 앞 50행과 `result_id`를 돌려줍니다. 나머지는 `query_result({ result_id, where, select, limit })`로 읽습니다. 보관은 300초입니다.
 
-응답이 `mcp.max_response_bytes`(기본 40,000)를 넘으면 `stdout.raw`를 줄 경계에서 자르고 `options.page`로 나머지를 읽게 안내합니다. 이 상한은 `run` 응답 봉투에만 적용됩니다. 파싱 결과만으로 상한을 넘으면 자르지 않고 그대로 돌려주며, 태스크 조회와 `query_result` 응답은 상한을 거치지 않습니다. 전송 응답은 같은 내용을 `content`와 `structuredContent`에 함께 싣습니다.
+응답이 `mcp.max_response_bytes`(기본 40,000)를 넘으면 `stdout.raw`를 줄 경계에서 자르고 `options.page`로 나머지를 읽게 안내합니다. 상한은 **직렬화한 응답 전체**에 걸립니다 — 전송 응답은 같은 내용을 `content`와 `structuredContent`에 함께 싣기 때문입니다. 넘으면 `structuredContent`를 빼고 텍스트만 남기며, 텍스트만으로도 넘으면 파싱 가능한 `response_too_large` 오류 봉투로 답합니다. 이 상한은 `run`, `task`, `query_result`, full 표면의 결과 조회 모두에 적용됩니다.
 
 ### 시험, 빌드, 린트
 
@@ -220,7 +220,7 @@ parism receipts export --format github             # markdown, github, sarif, js
 | `output.include_raw` | `false` | 파싱에 성공해도 `raw`를 싣기 |
 | `output.auto_retain_rows`, `output.preview_rows` | 100, 50 | 큰 결과 미리보기 |
 | `mcp.surface` | `core` | `full`은 2.x 도구 |
-| `mcp.max_response_bytes` | 40000 | `run` 응답 봉투의 상한. 태스크 조회와 `query_result`에는 적용되지 않는다 |
+| `mcp.max_response_bytes` | 40000 | 직렬화한 응답 전체의 상한. 넘으면 `structuredContent`를 빼고, 텍스트도 넘으면 `response_too_large` 오류 봉투 |
 | `tasks.max_concurrency`, `tasks.timeout_ms` | 2, 600000 | 태스크 |
 | `receipts.enabled` | `false` | 실행 영수증 |
 | `stats.enabled` | `true` | `parism stats`의 사용 통계 |

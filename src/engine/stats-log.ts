@@ -11,8 +11,10 @@
  * 작성일: 2026-11-12
  */
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
 import path from "node:path";
+import { withFileLock } from "../utils/file-lock.js";
 
 export type StatsKind = "run" | "guard_block" | "shell_reject" | "query" | "stop_block" | "stop_pass" | "hook_rewrite" | "hook_block";
 
@@ -65,9 +67,15 @@ export class StatsLog {
 
   /** 기록을 오래된 순서로 읽는다. since(ms epoch)를 주면 그 뒤의 기록만이다. */
   read(since?: number): StatsEvent[] {
-    if (!existsSync(this.file)) return [];
+    let text: string;
+    try {
+      text = readFileSync(this.file, "utf8");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
     const out: StatsEvent[] = [];
-    for (const line of readFileSync(this.file, "utf8").split("\n")) {
+    for (const line of text.split("\n")) {
       if (line.trim() === "") continue;
       try {
         const event = JSON.parse(line) as StatsEvent;
@@ -81,11 +89,33 @@ export class StatsLog {
     return out;
   }
 
-  /** 상한을 넘은 오래된 기록을 지운다 */
+  /**
+   * 상한을 넘은 오래된 기록을 지운다.
+   * 읽기·쓰기를 잠금 안에서 하고, 임시 파일에 쓴 뒤 rename으로 교체한다 — 동시 기록이 사라지지 않는다.
+   */
   prune(): void {
-    if (!existsSync(this.file) || statSync(this.file).size === 0) return;
-    const lines = readFileSync(this.file, "utf8").split("\n").filter(l => l.trim() !== "");
-    if (lines.length <= this.maxEntries) return;
-    writeFileSync(this.file, lines.slice(lines.length - this.maxEntries).join("\n") + "\n", { mode: 0o600 });
+    try {
+      withFileLock(`${this.file}.lock`, () => {
+        let text: string;
+        try {
+          text = readFileSync(this.file, "utf8");
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+          throw err;
+        }
+        const lines = text.split("\n").filter(l => l.trim() !== "");
+        if (lines.length <= this.maxEntries) return;
+        const tmp = `${this.file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+        writeFileSync(tmp, `${lines.slice(lines.length - this.maxEntries).join("\n")}\n`, { mode: 0o600 });
+        try {
+          renameSync(tmp, this.file);
+        } catch (err) {
+          try { unlinkSync(tmp); } catch { /** 이미 없다. */ }
+          throw err;
+        }
+      });
+    } catch (err) {
+      process.stderr.write(`[parism] WARNING: stats prune failed: ${(err as Error).message}\n`);
+    }
   }
 }

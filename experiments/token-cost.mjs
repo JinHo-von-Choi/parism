@@ -140,6 +140,38 @@ try {
   console.log(`  투영 후 토큰   ${projectedTok}`);
   console.log(`  줄어든 비율    ${savedPct.toFixed(1)}%`);
 
+  /**
+   * 응답 **전체** 기준 다섯 가지 측정 — README 의 대표 수치가 인용하는 값이다.
+   *
+   * 앞의 두 표는 `stdout.parsed` 만 쟀다. 실제 응답은 봉투 전체이고, 전송 응답은 같은 내용을
+   * `content` 와 `structuredContent` 에 함께 싣는다. 그래서 측정 경계를 밝히고 잰다.
+   */
+  const all      = await engine.run("ls", { args: ["-la", dir], limit: ENTRIES + 10 });
+  const allProj  = await engine.run("ls", { args: ["-la", dir], limit: ENTRIES + 10, select: ["name", "size_bytes"] });
+  const resultId = out.result_id ?? out.review?.result_id;
+  let   requeryTok = null;
+  if (resultId) {
+    const q = await engine.queryResult(resultId, {
+      where:  [{ field: "type", op: "eq", value: "file" }],
+      select: ["name"],
+      limit:  10,
+    });
+    requeryTok = countJsonTokens(JSON.stringify(q), TOKENIZER);
+  }
+
+  const rows5 = [
+    ["원문 (ls -la 표준 출력)",          rawTok],
+    ["기본 응답 (앞 50행 미리보기)",      countJsonTokens(JSON.stringify(out), TOKENIZER)],
+    ["전체 파싱 (limit 없음)",           countJsonTokens(JSON.stringify(all), TOKENIZER)],
+    ["전체 파싱 + select 2필드",         countJsonTokens(JSON.stringify(allProj), TOKENIZER)],
+    ["후속 질의 (query_result 10행)",    requeryTok],
+  ];
+  console.log(`\n  응답 전체 기준 (봉투 전체 직렬화 · fixture ${ENTRIES}개 · 토크나이저 ${TOKENIZER})`);
+  for (const [label, tok] of rows5) {
+    console.log(`  ${String(label).padEnd(30)} ${tok === null ? "보관 결과 없음" : tok}`);
+  }
+  console.log("  측정 경계: 전송 응답은 같은 내용을 content 와 structuredContent 에 함께 싣는다 — 실제 전송 토큰은 이보다 많다.");
+
   console.log("\n  읽는 법:");
   console.log("  - 이건 **측정치**다. 문장이 아니라 위 스크립트의 결과다.");
   console.log("  - 토크나이저를 바꾸면 값이 달라진다. 다른 출처의 수치와 섞지 않는다.");

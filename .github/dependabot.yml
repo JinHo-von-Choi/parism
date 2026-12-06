@@ -55,8 +55,6 @@ updates:
           - "vitest"
           - "@vitest/coverage-v8"
           - "eslint"
-          - "typescript-eslint"
-          - "@typescript-eslint/*"
 
   - package-ecosystem: github-actions
     directory: "/"

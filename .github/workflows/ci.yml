@@ -116,6 +116,17 @@ jobs:
       - name: Audit development dependencies
         run: npm audit --audit-level=critical
 
+      # 릴리스 아티팩트에 첨부할 SBOM. CycloneDX 1.5.
+      - name: Generate SBOM
+        run: npm sbom --sbom-format cyclonedx > sbom.cdx.json
+
+      - name: Upload SBOM
+        uses: actions/upload-artifact@v7
+        with:
+          name: sbom
+          path: sbom.cdx.json
+          if-no-files-found: error
+
   # Rust 크레이트 시험. 네이티브 정규식 엔진과 외부 파서 샌드박스는 Node 시험과 따로 돈다.
   rust:
     runs-on: ubuntu-latest

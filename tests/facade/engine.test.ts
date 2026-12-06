@@ -7,6 +7,12 @@ import { ParismEngine, createEngine } from "../../src/facade/engine.js";
 import { DEFAULT_CONFIG }             from "../../src/config/loader.js";
 import { createRegistry }             from "../../src/parsers/index.js";
 
+/** 시험용 임시 파일 경로. 예측 가능한 /tmp 이름 대신 mkdtemp 디렉터리 안에 만든다. */
+const TMP_ROOT = mkdtempSync(path.join(tmpdir(), "parism-engine-"));
+function tmpFile(name: string): string {
+  return path.join(TMP_ROOT, `${name}-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+}
+
 describe("createEngine()", () => {
   it("기본 설정으로 ParismEngine 인스턴스를 반환한다", async () => {
     const engine = await createEngine();
@@ -14,7 +20,7 @@ describe("createEngine()", () => {
   });
 
   it("configPath 지정 시 해당 파일의 guard 설정이 반영된다", async () => {
-    const configPath = `/tmp/prism-config-engine-${Date.now()}.json`;
+    const configPath = tmpFile("prism-config-engine");
     await writeFile(configPath, JSON.stringify({ guard: { timeout_ms: 4242 } }), "utf-8");
 
     try {

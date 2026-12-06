@@ -1,4 +1,3 @@
-import { parseLs }   from "../../src/parsers/fs/ls.js";
 import type { Scenario, ExtractionResult } from "../types.js";
 
 /**
@@ -23,25 +22,6 @@ function extractRawLs(raw: string): ExtractionResult {
     }).filter(Boolean);
 
     return { success: true, data: entries, timeMs: Date.now() - start };
-  } catch (e) {
-    return {
-      success:  false,
-      data:     null,
-      timeMs:   Date.now() - start,
-      errorMsg: String(e),
-    };
-  }
-}
-
-/**
- * Parism parseLs를 사용하는 JSON 추출기.
- * cmd와 args는 고정값 사용 (fixture는 ls -la 출력).
- */
-function extractJsonLs(raw: string): ExtractionResult {
-  const start = Date.now();
-  try {
-    const result = parseLs("ls", ["-la"], raw);
-    return { success: true, data: result, timeMs: Date.now() - start };
   } catch (e) {
     return {
       success:  false,

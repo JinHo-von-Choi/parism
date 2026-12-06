@@ -350,7 +350,12 @@ export function installHooks(options: { client?: HookClient; scope?: "project" |
   const home     = options.home ?? (process.env.HOME ?? "");
   const spec     = CLIENTS[client];
   const settings = spec.settings(scope, cwd, home);
-  const current  = existsSync(settings) ? JSON.parse(readFileSync(settings, "utf8")) as Record<string, unknown> : {};
+  let current: Record<string, unknown> = {};
+  try {
+    current = JSON.parse(readFileSync(settings, "utf8")) as Record<string, unknown>;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
   const t = spec.timeoutUnit;
   let next: Record<string, unknown>;
   if (client === "agy") {
@@ -372,7 +377,7 @@ export function installHooks(options: { client?: HookClient; scope?: "project" |
     next = { ...current, hooks };
   }
   mkdirSync(path.dirname(settings), { recursive: true });
-  const tmp = `${settings}.parism-tmp`;
+  const tmp = `${settings}.parism-tmp-${process.pid}`;
   writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
   renameSync(tmp, settings);
 
@@ -380,14 +385,19 @@ export function installHooks(options: { client?: HookClient; scope?: "project" |
   let created = false;
   if (!existsSync(hookConfigPath)) {
     mkdirSync(path.dirname(hookConfigPath), { recursive: true, mode: 0o700 });
-    writeFileSync(hookConfigPath, JSON.stringify({
-      guard:    {
-        profile: "build", allowed_paths: [cwd], allowed_commands: HOOK_ALLOWED_COMMANDS,
-        secrets: { output_redaction_enabled: true },
-      },
-      receipts: { enabled: true },
-    }, null, 2) + "\n", { mode: 0o600 });
-    created = true;
+    try {
+      /** wx로 만들어 다른 프로세스가 먼저 만든 설정을 덮어쓰지 않는다. */
+      writeFileSync(hookConfigPath, JSON.stringify({
+        guard:    {
+          profile: "build", allowed_paths: [cwd], allowed_commands: HOOK_ALLOWED_COMMANDS,
+          secrets: { output_redaction_enabled: true },
+        },
+        receipts: { enabled: true },
+      }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+      created = true;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+    }
   }
   return { settings, hook_config: hookConfigPath, created_hook_config: created };
 }

@@ -52,7 +52,6 @@ function extractRawNetstatMacos(raw: string): ExtractionResult {
       const parts = line.trim().split(/\s+/);
       const proto   = parts[0];
       const local   = parts[3];
-      const foreign = parts[4];
       const state   = parts[5] ?? "";
 
       // BUG: using colon split on macOS dot-separated address — port extraction fails

@@ -268,7 +268,7 @@ for (const [code, desc] of heavy) {
 // ── 오답 유형 분포 ────────────────────────────────────────────────────────
 
 console.log(`\n${"=".repeat(74)}`);
-console.log("  오답 유형 분포")
+console.log("  오답 유형 분포");
 console.log("=".repeat(74));
 const kinds = [...new Set(rows.map(r => r.wrong_kind))].sort();
 console.log("\n  코드                  전체    A      B");
