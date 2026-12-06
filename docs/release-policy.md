@@ -25,6 +25,17 @@
 - **개발 도구 하한**: Node 22와 24. vitest 5는 Node 20을 지원하지 않는다
 - **게시 도구**: Node 24에 딸린 npm을 쓰고 `npm install -g npm@latest`로 바꾸지 않는다. candidate와 publish의 npm 버전이 다르면 게시를 막는다
 
+## 공급망
+
+- **감사**: 저장소 트리는 `--omit=dev --audit-level=high`와 `--audit-level=critical`, 후보 tarball의 소비자 트리는 `npm audit --json`의 `metadata.vulnerabilities.total === 0`
+- **SBOM**: `audit` 잡이 CycloneDX 1.5 SBOM을 만들어 아티팩트로 올린다
+- **min-release-age**: 기본으로 켜지 않는다. 켜면 외부 긴급 패치를 설치할 수 없으므로, 도입할 때는 (1) 정확한 패키지의 한시 예외 절차와 (2) 감사 실행 시 `NPM_CONFIG_MIN_RELEASE_AGE=0` 완화를 먼저 정한다
+- **OSV-Scanner**: 도입하지 않았다. `npm audit` 대비 추가로 잡는 권고를 측정하지 않았고, 두 번째 필수 게이트로 넣을 근거가 아직 없다
+
+## MCP 프로토콜
+
+`serveStdio`가 연결마다 시대를 정한다. 2025-era(`initialize`)와 2026-07-28(`server/discover`)을 모두 받는다. 한 연결은 한 시대만 쓴다 — 2025-era로 연 연결에 `server/discover`를 보내면 `-32601`이다.
+
 ## 되돌리기
 
 ```bash
