@@ -92,9 +92,13 @@ export class ParismEngine {
     const tasks    = config.tasks ?? DEFAULT_TASKS;
     this.tasks     = new TaskManager({ ...DEFAULT_TASK_RETENTION, maxConcurrency: tasks.max_concurrency });
     this.services  = new ServiceManager({
-      maxConcurrency:  tasks.max_concurrency,
-      allowPersistent: tasks.allow_persistent_services === true,
-      logDir:          path.join(parismHome(), "services"),
+      maxConcurrency:        tasks.max_concurrency,
+      allowPersistent:       tasks.allow_persistent_services === true,
+      allowPersistentRawLogs: tasks.allow_persistent_raw_logs === true,
+      logRetentionMs:        typeof tasks.persistent_log_retention_ms === "number" && tasks.persistent_log_retention_ms >= 0
+        ? tasks.persistent_log_retention_ms
+        : 0,
+      logDir:                path.join(parismHome(), "services"),
     });
 
     const receipts = config.receipts ?? DEFAULT_RECEIPTS;

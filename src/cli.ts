@@ -307,7 +307,7 @@ export function createCli(): Command {
     .option("--since <when>", "Only receipts after this, e.g. 7d, 24h or a date")
     .option("--config <file>", "Config file to read instead of the global and project config")
     .action(async (options: { format: string; cwd?: string; since?: string; config?: string }) => {
-      const { receiptsExport, formatExportMarkdown, formatExportSarif } = await import("./cli/receipts.js");
+      const { receiptsExport, formatExportMarkdown, formatExportSarif, actionsEscape } = await import("./cli/receipts.js");
       const summary = await receiptsExport({ ...(options.cwd && { cwd: options.cwd }), ...(options.since && { since: options.since }), ...(options.config && { config: options.config }) });
       if (options.format === "json") console.log(JSON.stringify(summary));
       else if (options.format === "sarif") console.log(formatExportSarif(summary, PACKAGE_VERSION));
@@ -322,7 +322,9 @@ export function createCli(): Command {
         } else {
           console.log(markdown);
         }
-        for (const f of summary.failed_runs.slice(-20)) console.log(`::error title=parism::${f.command} failed: ${f.detail}`);
+        for (const f of summary.failed_runs.slice(-20)) {
+          console.log(`::error title=parism::${actionsEscape(`${f.command} failed: ${f.detail}`)}`);
+        }
         if (!summary.chain.ok) console.log("::error title=parism::receipt file failed the chain or signature check");
       } else {
         console.error(`[parism receipts] unknown format '${options.format}'`);

@@ -97,7 +97,7 @@ Node.js 20 이상이 필요합니다.
 
 행이 100개를 넘고 `limit`이 없으면 앞 50행과 `result_id`를 돌려줍니다. 나머지는 `query_result({ result_id, where, select, limit })`로 읽습니다. 보관은 300초입니다.
 
-응답이 `mcp.max_response_bytes`(기본 40,000)를 넘으면 `stdout.raw`를 줄 경계에서 자르고 `options.page`로 나머지를 읽게 안내합니다.
+응답이 `mcp.max_response_bytes`(기본 40,000)를 넘으면 `stdout.raw`를 줄 경계에서 자르고 `options.page`로 나머지를 읽게 안내합니다. 이 상한은 `run` 응답 봉투에만 적용됩니다. 파싱 결과만으로 상한을 넘으면 자르지 않고 그대로 돌려주며, 태스크 조회와 `query_result` 응답은 상한을 거치지 않습니다. 전송 응답은 같은 내용을 `content`와 `structuredContent`에 함께 싣습니다.
 
 ### 시험, 빌드, 린트
 
@@ -125,6 +125,7 @@ Node.js 20 이상이 필요합니다.
 
 - 태스크는 `tasks.timeout_ms`(기본 10분)까지 실행합니다. `wait_ms`(최대 30초)는 끝나거나 새 실패가 나오면 바로 답합니다.
 - 서비스는 `ready_port`나 `ready_pattern`으로 준비를 확인하고, `lease_ms`(최대 5분)가 지나면 종료합니다.
+- `persist` 서비스는 출력을 로그 파일에 남기고 lease가 끝나면 지웁니다. 출력 리댁션이 켜져 있으면 거절하며, 호스트 설정 `tasks.allow_persistent_raw_logs`로 허용합니다.
 - 동시에 `tasks.max_concurrency`(기본 2)개까지 실행합니다. 슬롯이 차면 `task_slots_full`입니다.
 
 ## 실패
@@ -219,7 +220,7 @@ parism receipts export --format github             # markdown, github, sarif, js
 | `output.include_raw` | `false` | 파싱에 성공해도 `raw`를 싣기 |
 | `output.auto_retain_rows`, `output.preview_rows` | 100, 50 | 큰 결과 미리보기 |
 | `mcp.surface` | `core` | `full`은 2.x 도구 |
-| `mcp.max_response_bytes` | 40000 | 응답 한 건의 상한 |
+| `mcp.max_response_bytes` | 40000 | `run` 응답 봉투의 상한. 태스크 조회와 `query_result`에는 적용되지 않는다 |
 | `tasks.max_concurrency`, `tasks.timeout_ms` | 2, 600000 | 태스크 |
 | `receipts.enabled` | `false` | 실행 영수증 |
 | `stats.enabled` | `true` | `parism stats`의 사용 통계 |

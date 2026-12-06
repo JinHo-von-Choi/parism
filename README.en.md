@@ -97,7 +97,7 @@ Assignments before a command (`CI=1 npm test`, `env CFLAGS=-O0 make`) accept onl
 
 With more than 100 rows and no `limit`, the first 50 rows come back with a `result_id`. Read the rest with `query_result({ result_id, where, select, limit })`. Results are kept for 300 seconds.
 
-A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut at a line boundary, with a pointer to `options.page` for the rest.
+A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut at a line boundary, with a pointer to `options.page` for the rest. The bound applies to the `run` envelope only. A parsed result that alone exceeds it is returned uncut, and task lookups and `query_result` responses do not go through it. The wire response carries the same content in both `content` and `structuredContent`.
 
 ### Tests, builds, linters
 
@@ -125,6 +125,7 @@ A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut a
 
 - A task runs up to `tasks.timeout_ms` (default 10 minutes). `wait_ms` (at most 30 s) answers as soon as the task ends or reports a new failure.
 - A service is ready when `ready_port` opens or `ready_pattern` appears, and is stopped when `lease_ms` (at most 5 minutes) runs out.
+- A `persist` service writes its output to a log file and deletes it when the lease ends. It is refused while output redaction is on, unless the host config sets `tasks.allow_persistent_raw_logs`.
 - Up to `tasks.max_concurrency` (default 2) run at once. When all slots are taken, the start fails with `task_slots_full`.
 
 ## Failures
@@ -219,7 +220,7 @@ The verdict is one of `ok`, `missing`, `failed`, `stale` (changed after the run)
 | `output.include_raw` | `false` | Keep `raw` even when parsing succeeded |
 | `output.auto_retain_rows`, `output.preview_rows` | 100, 50 | Large-result preview |
 | `mcp.surface` | `core` | `full` gives the 2.x tools |
-| `mcp.max_response_bytes` | 40000 | Upper bound of one response |
+| `mcp.max_response_bytes` | 40000 | Upper bound of the `run` envelope. Task lookups and `query_result` are not bounded by it |
 | `tasks.max_concurrency`, `tasks.timeout_ms` | 2, 600000 | Tasks |
 | `receipts.enabled` | `false` | Run receipts |
 | `stats.enabled` | `true` | Usage stats for `parism stats` |

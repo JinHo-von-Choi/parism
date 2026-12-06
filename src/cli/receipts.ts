@@ -184,7 +184,15 @@ export async function receiptsExport(options: { cwd?: string; config?: string; s
 }
 
 function mdEscape(text: string): string {
-  return text.replace(/\|/g, "\\|").replace(/\n/g, " ");
+  return text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+
+/**
+ * GitHub Actions 워크플로 명령의 데이터를 이스케이프한다.
+ * 줄바꿈이 그대로 들어가면 뒤에 `::add-mask::` 같은 다른 명령을 붙일 수 있다.
+ */
+export function actionsEscape(value: string): string {
+  return value.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
 }
 
 export function formatExportMarkdown(s: ExportSummary): string {

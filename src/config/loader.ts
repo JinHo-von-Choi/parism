@@ -106,6 +106,17 @@ export interface PrismTasksConfig {
    * lease_ms까지 남았다가 감시 프로세스가 종료한다. 호스트 설정에서만 켤 수 있다.
    */
   allow_persistent_services?: boolean;
+  /**
+   * true면 출력 리댁션이 켜져 있어도 persist 서비스의 원문 로그를 디스크에 남긴다.
+   * 기본값은 false다 — 리댁션이 켜진 상태에서 원문 로그를 남기면 가린 값이 디스크에 남는다.
+   * 호스트 설정에서만 켤 수 있다.
+   */
+  allow_persistent_raw_logs?: boolean;
+  /**
+   * persist 서비스 로그를 남기는 시간(ms). lease가 끝난 뒤 이 시간이 지나면 지운다.
+   * 기본값은 0이다 — lease가 끝나면 바로 지운다. 호스트 설정에서만 켤 수 있다.
+   */
+  persistent_log_retention_ms?: number;
 }
 
 /**

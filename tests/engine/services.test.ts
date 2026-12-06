@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, afterAll } from "vitest";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import http from "node:http";
@@ -119,6 +119,49 @@ describe("run(mode: service)", () => {
     expect(await get(port)).toBe("pong");
     await new Promise(r => setTimeout(r, 7_000));
     await expect(get(port)).rejects.toThrow();
+    rmSync(home, { recursive: true, force: true });
+  }, 20_000);
+
+  it("리댁션이 켜져 있으면 persist를 거절하고, 호스트가 원문 로그를 허용하면 받는다", async () => {
+    const base = structuredClone(DEFAULT_CONFIG);
+    base.guard.allowed_paths    = [dir];
+    base.guard.profile          = "build";
+    base.guard.allowed_commands = [...base.guard.allowed_commands, "node"];
+    base.guard.secrets          = { ...base.guard.secrets, output_redaction_enabled: true };
+    base.tasks = { ...base.tasks, allow_persistent_services: true };
+
+    const refusedEngine = new ParismEngine(base, createRegistry());
+    const refused = await refusedEngine.startService("", { command: `node server.js ${PORT + 5}`, cwd: dir, persist: true, lease_ms: 2_000 });
+    expect(!refused.started && refused.envelope.failure?.reason).toBe("persist_not_allowed");
+    refusedEngine.cancelAllTasks();
+
+    const allowed = structuredClone(base);
+    allowed.tasks = { ...allowed.tasks, allow_persistent_raw_logs: true };
+    const allowedEngine = new ParismEngine(allowed, createRegistry());
+    const started = await allowedEngine.startService("", { command: `node server.js ${PORT + 6}`, cwd: dir, ready_port: PORT + 6, persist: true, lease_ms: 2_000 });
+    expect(started.started).toBe(true);
+    allowedEngine.cancelAllTasks();
+  }, 20_000);
+
+  it("persist 로그는 lease가 끝나면 지워진다", async () => {
+    const port = PORT + 7;
+    const home = mkdtempSync(path.join(tmpdir(), "parism-svc-log-"));
+    const script = `
+      import { ParismEngine } from ${JSON.stringify(path.resolve("dist/facade/engine.js"))};
+      import { DEFAULT_CONFIG } from ${JSON.stringify(path.resolve("dist/config/loader.js"))};
+      import { createRegistry } from ${JSON.stringify(path.resolve("dist/parsers/index.js"))};
+      const c = structuredClone(DEFAULT_CONFIG);
+      c.guard.allowed_paths = [${JSON.stringify(dir)}]; c.guard.profile = "build"; c.guard.allowed_commands.push("node");
+      c.tasks = { ...c.tasks, allow_persistent_services: true };
+      const e = new ParismEngine(c, createRegistry());
+      const r = await e.startService("", { command: "node server.js ${port}", cwd: ${JSON.stringify(dir)}, ready_port: ${port}, lease_ms: 2000, persist: true });
+      console.log(JSON.stringify({ started: r.started }));
+      process.exit(0);`;
+    const out = execFileSync(process.execPath, ["--input-type=module", "-e", script], { env: { ...process.env, PARISM_HOME: home } }).toString();
+    expect(JSON.parse(out.trim().split("\n").pop()!)).toEqual({ started: true });
+    expect(readdirSync(path.join(home, "services")).filter(f => f.endsWith(".log")).length).toBe(1);
+    await new Promise(r => setTimeout(r, 7_000));
+    expect(readdirSync(path.join(home, "services")).filter(f => f.endsWith(".log"))).toEqual([]);
     rmSync(home, { recursive: true, force: true });
   }, 20_000);
 });

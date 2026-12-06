@@ -15,7 +15,7 @@
 
 import { spawn, type ChildProcess }                  from "node:child_process";
 import { randomBytes }                               from "node:crypto";
-import { closeSync, mkdirSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readSync, statSync, unlinkSync } from "node:fs";
 import net                                           from "node:net";
 import path                                          from "node:path";
 import type { PrismConfig }                          from "../config/loader.js";
@@ -122,7 +122,15 @@ function readTail(file: string, maxBytes: number): string {
 export class ServiceManager {
   private readonly entries = new Map<string, ServiceEntry>();
 
-  constructor(private readonly limits: { maxConcurrency: number; allowPersistent: boolean; logDir: string }) {}
+  constructor(private readonly limits: {
+    maxConcurrency: number;
+    allowPersistent: boolean;
+    /** 출력 리댁션이 켜져 있어도 persist 로그를 남길지. 꺼져 있으면 리댁션이 켜진 persist를 거절한다. */
+    allowPersistentRawLogs: boolean;
+    /** persist 로그를 남기는 시간(ms). lease가 끝난 뒤 이 시간이 지나면 지운다. */
+    logRetentionMs: number;
+    logDir: string;
+  }) {}
 
   has(id: string): boolean {
     return id.startsWith("svc_");
@@ -142,6 +150,14 @@ export class ServiceManager {
     }
     if (opts.persist === true && !this.limits.allowPersistent) {
       return { ok: false, reason: "persist_not_allowed", message: "persist needs tasks.allow_persistent_services in the host config" };
+    }
+    if (opts.persist === true && config.guard.secrets?.output_redaction_enabled === true && !this.limits.allowPersistentRawLogs) {
+      return {
+        ok: false,
+        reason: "persist_not_allowed",
+        message: "persist writes the raw output to disk while output redaction is on, so the redacted values would stay on disk; "
+          + "set tasks.allow_persistent_raw_logs in the host config to allow it, or turn redaction off",
+      };
     }
     if (opts.ready_port !== undefined && (!Number.isInteger(opts.ready_port) || opts.ready_port < 1 || opts.ready_port > 65535)) {
       return { ok: false, reason: "invalid_service", message: "ready_port must be an integer from 1 to 65535" };
@@ -202,7 +218,7 @@ export class ServiceManager {
     if (entry.pgid !== undefined) {
       if (persist) {
         child.unref();
-        this.spawnWatchdog(entry.pgid, leaseMs);
+        this.spawnWatchdog(entry.pgid, leaseMs, logFile);
       } else {
         trackProcessGroup(entry.pgid);
       }
@@ -233,11 +249,28 @@ export class ServiceManager {
     return { ok: true, task: await this.snapshot(entry) };
   }
 
-  /** persist 서비스를 lease 끝에 종료하는 감시 프로세스. Parism 서버와 따로 산다. */
-  private spawnWatchdog(pgid: number, leaseMs: number): void {
-    const script = `setTimeout(()=>{try{process.kill(-${pgid},"SIGTERM")}catch{}setTimeout(()=>{try{process.kill(-${pgid},"SIGKILL")}catch{}process.exit(0)},${TERM_GRACE_MS})},${leaseMs})`;
+  /** persist 서비스를 lease 끝에 종료하고 로그를 지우는 감시 프로세스. Parism 서버와 따로 산다. */
+  private spawnWatchdog(pgid: number, leaseMs: number, logFile: string | undefined): void {
+    const unlink = `try{require("node:fs").unlinkSync(${JSON.stringify(logFile ?? "")})}catch{}`;
+    const tail = logFile === undefined
+      ? "process.exit(0)"
+      : this.limits.logRetentionMs > 0
+        ? `setTimeout(()=>{${unlink}process.exit(0)},${this.limits.logRetentionMs})`
+        : `${unlink}process.exit(0)`;
+    const script = `setTimeout(()=>{try{process.kill(-${pgid},"SIGTERM")}catch{}setTimeout(()=>{try{process.kill(-${pgid},"SIGKILL")}catch{}${tail}},${TERM_GRACE_MS})},${leaseMs})`;
     const dog = spawn(process.execPath, ["-e", script], { detached: true, stdio: "ignore", windowsHide: true });
     dog.unref();
+  }
+
+  /** persist 서비스의 로그 파일을 지운다. 없으면 아무 일도 하지 않는다. */
+  private deleteLog(entry: ServiceEntry): void {
+    if (entry.logFile === undefined) return;
+    try {
+      unlinkSync(entry.logFile);
+    } catch {
+      /** 이미 없다. */
+    }
+    entry.logFile = undefined;
   }
 
   private async waitReady(entry: ServiceEntry, readyRe: RegExp | undefined, port: number | undefined, waitMs: number): Promise<void> {
@@ -274,6 +307,11 @@ export class ServiceManager {
     signalGroup(entry, "SIGTERM");
     const kill = setTimeout(() => signalGroup(entry, "SIGKILL"), TERM_GRACE_MS);
     kill.unref();
+    /** 감시 프로세스가 없는 환경(Windows)에서도 로그가 남지 않게 한다. */
+    if (entry.persist) {
+      const drop = setTimeout(() => this.deleteLog(entry), TERM_GRACE_MS + this.limits.logRetentionMs);
+      drop.unref();
+    }
   }
 
   private async snapshot(entry: ServiceEntry): Promise<TaskSnapshot> {
@@ -365,6 +403,10 @@ export class ServiceManager {
 
   private prune(): void {
     const now = Date.now();
-    for (const [id, e] of this.entries) if (e.finishedAt !== undefined && now - e.finishedAt > FINISHED_TTL_MS) this.entries.delete(id);
+    for (const [id, e] of this.entries) {
+      if (e.finishedAt === undefined || now - e.finishedAt <= FINISHED_TTL_MS) continue;
+      this.deleteLog(e);
+      this.entries.delete(id);
+    }
   }
 }

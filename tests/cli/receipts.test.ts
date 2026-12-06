@@ -6,11 +6,11 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { execFileSync }                    from "node:child_process";
+import { execFileSync, spawnSync }          from "node:child_process";
 import { mkdtempSync, writeFileSync }      from "node:fs";
 import { tmpdir }                          from "node:os";
 import path                                from "node:path";
-import { autoKeyFile, formatCheck, parseRequire, receiptsCheck, receiptsList } from "../../src/cli/receipts.js";
+import { actionsEscape, autoKeyFile, formatCheck, formatExportMarkdown, parseRequire, receiptsCheck, receiptsList, type ExportSummary } from "../../src/cli/receipts.js";
 import { ReceiptStore, loadSigningKey, signReceipt, workspaceState, type Receipt } from "../../src/engine/receipts.js";
 
 let repo:      string;
@@ -99,5 +99,45 @@ describe("receiptsList()", () => {
     await addReceipt({ id: "rcp_latest", cmd: "npx", args: ["tsc", "--noEmit"] });
     const list = await receiptsList({ limit: 1, config: hostConfig });
     expect(list.map(r => r.id)).toEqual(["rcp_latest"]);
+  });
+});
+
+describe("Actions 출력 이스케이프", () => {
+  it("줄바꿈과 %를 바꿔 워크플로 명령 주입을 막는다", () => {
+    expect(actionsEscape("a\nb")).toBe("a%0Ab");
+    expect(actionsEscape("a\r\nb")).toBe("a%0D%0Ab");
+    expect(actionsEscape("100%")).toBe("100%25");
+    expect(actionsEscape("x\n::add-mask::secret")).toBe("x%0A::add-mask::secret");
+  });
+
+  it("markdown 표는 백슬래시와 파이프를 모두 이스케이프한다", () => {
+    const command = "echo a" + "\\" + "|b";
+    const summary: ExportSummary = {
+      generated_at: new Date().toISOString(), cwd: repo, receipts: 1,
+      commands: [{ command, runs: 1, last_exit: 1, last_at: new Date().toISOString(), fresh: false }],
+      tests: { passed: 0, failed: 1, skipped: 0 }, diagnostics: { errors: 0, warnings: 0 },
+      failed_runs: [{ command, at: new Date().toISOString(), detail: "exit code 1", id: "rcp_1" }],
+      failed_runs_total: 1, fresh: false,
+      chain: { ok: true, entries: 1, signed: false, problems: [] },
+      guard_blocks: 0, blocked_commands: [], saved_tokens: 0,
+    };
+    const escaped = command.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
+    expect(formatExportMarkdown(summary)).toContain(escaped);
+  });
+
+  it("receipts export --format github는 줄바꿈이 든 명령을 한 줄로 낸다", async () => {
+    const cliHome = mkdtempSync(path.join(tmpdir(), "parism-cli-actions-"));
+    const workspace = await workspaceState(repo, { untrackedMaxFiles: 2000, untrackedMaxBytes: 64 * 1024 * 1024 });
+    new ReceiptStore(path.join(cliHome, "receipts"), { maxEntries: 500, maxAgeDays: 30 }).append({
+      id: "rcp_inject", cmd: "echo", args: ["x\n::add-mask::secret"], cwd: repo, exit_code: 1,
+      started_at: new Date().toISOString(), duration_ms: 1, output_sha256: "0".repeat(64),
+      ...(workspace && { workspace }),
+    });
+    const env = { ...process.env, PARISM_HOME: cliHome };
+    delete env.GITHUB_STEP_SUMMARY;
+    const run = spawnSync(process.execPath, ["dist/index.js", "receipts", "export", "--format", "github", "--cwd", repo], { env, encoding: "utf8" });
+    expect(run.stdout).toContain("%0A::add-mask::secret");
+    expect(run.stdout.split("\n").some(line => line.startsWith("::add-mask::"))).toBe(false);
+    expect(run.status).toBe(1);
   });
 });
