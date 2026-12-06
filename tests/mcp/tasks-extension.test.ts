@@ -299,6 +299,31 @@ describe("Tasks 확장(io.modelcontextprotocol/tasks)", () => {
       await new Promise(resolve => setTimeout(resolve, 100));
     }
   });
+
+  it("상한이 너무 작으면 결과를 싣지 않고 상태만 돌려준다", async () => {
+    const tinyServer = createServer(config({ maxResponseBytes: 700 }) as never, createRegistry());
+    const tiny       = createMcpHandler(() => tinyServer);
+    const started    = await rpc(tiny, "tools/call", {
+      name:      "run",
+      arguments: { command: `cat ${path.join(dir, "big.txt")}`, cwd: dir, mode: "task", options: { contract_version: "next" } },
+    }, { declare: true, name: "run" });
+    const taskId = started.result?.taskId as string;
+    expect(taskId).toMatch(/^task_/);
+
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const got = await rpc(tiny, "tasks/get", { taskId }, { declare: true, name: taskId });
+      if (got.error !== undefined) throw new Error(`tasks/get failed: ${got.error.code}`);
+      if (got.result?.status !== "working") {
+        expect(got.result?.status).toBe("completed");
+        expect(got.result?.result).toBeUndefined();
+        expect(Buffer.byteLength(JSON.stringify(got.result), "utf8")).toBeLessThanOrEqual(700);
+        break;
+      }
+      if (Date.now() > deadline) throw new Error("task did not finish");
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  });
 });
 
 describe("2025-era 연결", () => {

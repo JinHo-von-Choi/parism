@@ -27,7 +27,7 @@ const POLL_INTERVAL_MS = 1_000;
 /** SDK가 결과에 붙이는 _meta(serverInfo 등)를 위해 남겨 두는 바이트. */
 const SDK_META_RESERVE = 256;
 
-/** 결과 봉투를 줄일 때 쓰는 최소 예산. 이보다 작으면 봉투가 비어 버리므로 바닥을 둔다. */
+/** 결과 봉투를 실을 수 있는 최소 예산(바이트). 남은 예산이 이보다 작으면 결과를 싣지 않는다. */
 const MIN_RESULT_BUDGET = 1_024;
 
 export interface TasksExtensionOptions {
@@ -170,7 +170,8 @@ export class TasksExtension {
       pollIntervalMs: POLL_INTERVAL_MS,
     };
     if (outer.status !== "completed" || !task.result) return outer;
-    return { ...outer, result: this.embeddedResult(task, outer) };
+    const result = this.embeddedResult(task, outer);
+    return result === undefined ? outer : { ...outer, result };
   }
 
   /**
@@ -183,12 +184,18 @@ export class TasksExtension {
     return task.elapsed_ms + this.opts.finishedTtlMs;
   }
 
-  /** 태스크 필드까지 합쳐 서버 상한을 넘지 않도록 결과 봉투를 줄여서 싣는다. */
-  private embeddedResult(task: TaskSnapshot, outer: Omit<TaskView, "result">): CallToolResult {
+  /**
+   * 태스크 필드까지 합쳐 서버 상한을 넘지 않도록 결과 봉투를 줄여서 싣는다.
+   * 남은 예산이 최소 봉투보다 작으면 결과를 싣지 않는다. 상한을 넘겨 보내는 것보다 상태만 알리고
+   * run({ task_id })로 읽게 하는 편이 낫다.
+   */
+  private embeddedResult(task: TaskSnapshot, outer: Omit<TaskView, "result">): CallToolResult | undefined {
     const envelope = task.result!;
     const max      = this.opts.maxResponseBytes;
     if (max === undefined) return this.opts.toResult(envelope, undefined);
     const overhead = Buffer.byteLength(JSON.stringify({ resultType: "complete", ...outer }), "utf8") + SDK_META_RESERVE;
-    return this.opts.toResult(envelope, Math.max(MIN_RESULT_BUDGET, max - overhead));
+    const budget   = max - overhead;
+    if (budget < MIN_RESULT_BUDGET) return undefined;
+    return this.opts.toResult(envelope, budget);
   }
 }
