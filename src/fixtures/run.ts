@@ -11,13 +11,15 @@
  * 같은 도구가 각각 되짚을 뿐, 판정 방식(변화 경로 목록)은 `replay.ts` 가 하나로 통일한다.
  */
 
-import { readdirSync, readFileSync, existsSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createRegistry } from "../parsers/index.js";
-import type { ParserPack } from "../parsers/registry.js";
+import { EXTERNAL_PARSER_DEFAULTS } from "../config/loader.js";
+import { isSandboxPack } from "../parsers/external/sandboxed.js";
+import { replayIsolatedFixtures } from "../parsers/external/host.js";
+import { readPackRegistry, verifyPackApproval } from "../cli/pack-registry.js";
 import { validateManifest, type FixtureManifest } from "./manifest.js";
 import { formatChanges, replayManifest, type ReplayOptions, type ReplayResult } from "./replay.js";
-import { runFixtureTests } from "../cli/test-runner.js";
 
 export interface LoadedFixture {
   file: string;
@@ -136,11 +138,10 @@ export function formatReport(report: ReplayReport, limit = 20): string {
  * 계획서 4.5장: "`runFixtureTests` helper 를 CLI test 과 연결" — 둘을 **한 명령**에서 돌려야
  * 회귀 고리가 하나다. 어느 한쪽만 돌면 한쪽의 회귀는 눈에 보이지 않는다.
  *
- * ## 격리를 건드리지 않는다
+ * ## 격리를 풀지 않는다
  *
- * 워커 격리(`loadIsolatedPack`)로 등록된 팩은 팩 객체 자체를 메인 스레드로 가져올 수 없다 —
- * `schema`(Zod 객체)와 `fixtures`(함수 포함)는 구조 복제 대상이 아니다.
- * 그래도 **격리를 풀어 되짚으면 안 된다.** 대신 **"이 경로로 되짚을 수 없다" 고 밝히고 건너뛴다.**
+ * 팩 모듈은 메인 스레드로 가져오지 않는다. 워커 안에서 되짚고 개수만 받는다.
+ * 승인이 없거나 승인 뒤 내용이 바뀐 팩, 샌드박스 팩은 되짚을 수 없다고 밝히고 건너뛴다.
  * 조용히 통과시키면 회귀 0건이라는 거짓말이 된다.
  */
 export interface PackReplayResult {
@@ -160,42 +161,33 @@ export interface PackReplayReport {
   skipped: number;
 }
 
-/** 등록된 팩 이름과 경로. 레지스트리가 없거나 깨졌으면 그 사실 자체를 드러낸다. */
-function readRegistry(home: string): Record<string, { path: string; isolation?: string }> {
-  const path = join(home, "registry.json");
-  if (!existsSync(path)) return {};
-  try {
-    const parsed = JSON.parse(readFileSync(path, "utf-8"));
-    return parsed !== null && typeof parsed === "object" ? parsed as Record<string, { path: string }> : {};
-  } catch {
-    return {};
-  }
-}
-
-export async function replayRegisteredPacks(
-  loadPack: (path: string) => Promise<ParserPack>,
-  home: string,
-): Promise<PackReplayReport> {
-  const entries = readRegistry(home);
+export async function replayRegisteredPacks(home: string): Promise<PackReplayReport> {
+  const entries = readPackRegistry(home);
   const results: PackReplayResult[] = [];
+  const limits  = {
+    timeLimitMs:   EXTERNAL_PARSER_DEFAULTS.external_time_limit_ms,
+    memoryLimitMb: EXTERNAL_PARSER_DEFAULTS.external_memory_limit_mb,
+  };
 
   for (const [name, entry] of Object.entries(entries)) {
-    const isolation = (entry as { isolation?: string }).isolation;
-    if (isolation === "worker") {
-      /** 격리를 풀면 안 된다 — 대신 왜 못 돌렸는지 말한다. */
-      results.push({ name, status: "not_replayable", total: 0, passed: 0, failed: 0, errored: 0, reason: "워커 격리로 등록되어 이 경로에서 팩 객체를 가져올 수 없다 (격리를 풀지 않는다)" });
+    const skip = (reason: string): void => {
+      results.push({ name, status: "not_replayable", total: 0, passed: 0, failed: 0, errored: 0, reason });
+    };
+    const approval = verifyPackApproval(entry);
+    if (!approval.ok) { skip(approval.reason); continue; }
+    if (isSandboxPack(entry.path)) {
+      skip("샌드박스 팩은 이 경로로 되짚을 수 없다 (격리를 풀지 않는다)");
       continue;
     }
     try {
-      const pack = await loadPack(entry.path);
-      if (!Array.isArray(pack.fixtures) || pack.fixtures.length === 0) {
-        results.push({ name, status: "no_fixtures", total: 0, passed: 0, failed: 0, errored: 0, reason: "팩 안에 fixture 가 없다" });
-        continue;
-      }
-      const r = runFixtureTests(pack);
-      results.push({ name, status: "replayed", total: r.total, passed: r.passed, failed: r.failed, errored: r.errored });
+      const r = replayIsolatedFixtures(entry.path, limits);
+      results.push({
+        name, status: r.total === 0 ? "no_fixtures" : "replayed",
+        total: r.total, passed: r.passed, failed: r.failed, errored: r.errored,
+        ...(r.total === 0 && { reason: "팩 안에 fixture 가 없다" }),
+      });
     } catch (err) {
-      results.push({ name, status: "not_replayable", total: 0, passed: 0, failed: 0, errored: 0, reason: `팩을 읽지 못했다: ${err instanceof Error ? err.message : String(err)}` });
+      skip(`팩을 읽지 못했다: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
   return {

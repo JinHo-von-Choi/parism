@@ -234,6 +234,70 @@ function runParse(pack, request) {
 }
 
 /**
+ * @param {unknown} value
+ * @returns {string}
+ */
+function kindOf(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  return typeof value;
+}
+
+/**
+ * 두 값이 구조적으로 같은지. 객체 키 순서는 계약이 아니고 배열 순서는 값이다.
+ * 판정은 src/fixtures/replay.ts의 diffJson과 같은 규칙을 따른다.
+ * @param {unknown} expected
+ * @param {unknown} actual
+ * @returns {boolean}
+ */
+function structurallyEqual(expected, actual) {
+  if (kindOf(expected) !== kindOf(actual)) return false;
+  if (Array.isArray(expected) && Array.isArray(actual)) {
+    if (expected.length !== actual.length) return false;
+    return expected.every((item, i) => structurallyEqual(item, actual[i]));
+  }
+  if (expected !== null && actual !== null && typeof expected === "object" && typeof actual === "object") {
+    const e = /** @type {Record<string, unknown>} */ (expected);
+    const a = /** @type {Record<string, unknown>} */ (actual);
+    const keys = Object.keys(e);
+    if (keys.length !== Object.keys(a).length) return false;
+    return keys.every(key => Object.hasOwn(a, key) && structurallyEqual(e[key], a[key]));
+  }
+  if (expected === actual) return true;
+  return typeof expected === "number" && typeof actual === "number" && Number.isNaN(expected) && Number.isNaN(actual);
+}
+
+/**
+ * 팩 안의 fixture를 되짚는다. 스키마가 없으면 시험할 수 없으므로 오류로 센다.
+ * @param {Record<string, any>} pack
+ * @param {{ id: number }} request
+ */
+function runReplay(pack, request) {
+  try {
+    const fixtures  = Array.isArray(pack.fixtures) ? pack.fixtures : [];
+    const hasSchema = Boolean(pack.schema) && typeof pack.schema.safeParse === "function";
+    let passed = 0;
+    let failed = 0;
+    let errored = 0;
+    for (const fixture of fixtures) {
+      if (!hasSchema) { errored++; continue; }
+      try {
+        const expectedError = schemaViolation(pack, fixture.expected);
+        const actual        = pack.parse(fixture.input, fixture.args);
+        const actualError   = schemaViolation(pack, actual);
+        if (expectedError === undefined && actualError === undefined && structurallyEqual(fixture.expected, actual)) passed++;
+        else failed++;
+      } catch {
+        errored++;
+      }
+    }
+    return { id: request.id, ok: true, value: { name: pack.name, total: fixtures.length, passed, failed, errored } };
+  } catch (err) {
+    return { id: request.id, ok: false, error: errorOf(err) };
+  }
+}
+
+/**
  * 계약의 함수 선언을 위치로 찾아 호출한다.
  * @param {Record<string, any>} pack
  * @param {{ id: number; path: (string | number)[]; args: unknown[] }} request
@@ -260,6 +324,7 @@ try {
   }
   port.on("message", (/** @type {any} */ request) => {
     if (request.op === "parse") return reply(runParse(pack, request));
+    if (request.op === "replay") return reply(runReplay(pack, request));
     if (request.op === "values") {
       /** 계약 정규식은 이 워커 안에서만 실행한다. 판정 결과만 메인 스레드로 보낸다. */
       return reply({ id: request.id, ok: true, value: valueVerdicts(effectiveContract(pack, request.args), request.flagValues ?? {}) });

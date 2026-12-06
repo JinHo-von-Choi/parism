@@ -247,10 +247,10 @@ const tests  = await sh.vitest.run();                 // 실패마다 attributio
 parism capture "htop -b -n 1"    # 실제 출력을 fixture로 저장
 parism init-parser htop           # 파서 팩 생성
 parism test ~/.parism/fixtures    # fixture로 파서 검증
-parism add ./htop                 # 등록
+parism add ./htop --approve       # 등록 (승인 없이는 팩을 읽지 않는다)
 ```
 
-등록한 팩은 팩마다 워커 스레드에서 실행됩니다(장애 격리). 인터페이스와 fixture 형식은 [SPECIFICATION.md](SPECIFICATION.md) 5장에 있습니다.
+`--approve`는 팩 내용 해시를 계산해 `registry.json`에 남깁니다. 시작 시 로더는 승인 해시와 지금 내용을 대조하고, 다르면 그 팩을 건너뜁니다. 등록한 팩은 언제나 격리 실행(워커 스레드, `parser.wasm`이 있으면 샌드박스)으로 읽습니다. 인터페이스와 fixture 형식은 [SPECIFICATION.md](SPECIFICATION.md) 5장에 있습니다.
 
 ## CLI
 

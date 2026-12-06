@@ -247,10 +247,10 @@ Guard refusals and run failures are `ok: false` results, not exceptions.
 parism capture "htop -b -n 1"    # save real output as a fixture
 parism init-parser htop           # create a parser pack
 parism test ~/.parism/fixtures    # check the parser against fixtures
-parism add ./htop                 # register it
+parism add ./htop --approve       # register it (without approval the pack is not read)
 ```
 
-Registered packs run in a worker thread each (fault isolation). The interface and fixture format are in chapter 5 of [SPECIFICATION.md](SPECIFICATION.md).
+`--approve` records the pack content digest in `registry.json`. At start the loader compares the approved digest with the current content and skips the pack when they differ. Registered packs are always read in isolation (a worker thread, or the sandbox when the pack has `parser.wasm`). The interface and fixture format are in chapter 5 of [SPECIFICATION.md](SPECIFICATION.md).
 
 ## CLI
 

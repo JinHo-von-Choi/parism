@@ -7,6 +7,30 @@
 
 ## [Unreleased]
 
+### Added
+
+- 실행 영수증에 **실행 시작 시점의 작업 공간 상태**(`workspace_before`)를 싣는다. 실행 도중 상태가 바뀌면 그 영수증은 `unverifiable`이다 — 바뀌기 전 시험의 통과가 바뀐 뒤 상태에 붙지 않는다.
+- 영수증 파일 밖에 **신뢰 위치**(앵커)를 남긴다. 첫 줄의 `prev`, 마지막 줄의 해시, 줄 수를 대조해 끝부분 삭제·앞부분 교체·외부 추가를 잡는다.
+- `parism add`에 `--approve`가 필요하다. 승인 없이는 팩을 읽지 않고 거절하며, 승인하면 내용 해시·실행 방식(`worker`/`sandbox`)을 `registry.json`에 남긴다. 시작 시 로더는 승인 해시와 지금 내용을 대조한다.
+- `tasks.allow_persistent_raw_logs`, `tasks.persistent_log_retention_ms`. persist 서비스 로그는 lease가 끝나면 지워진다.
+
+### Changed
+
+- 영수증 쓰기를 잠금 안에서 직렬화하고, 파일을 임시 파일에 쓴 뒤 `rename`으로 교체한다. 보관 정리는 **앞부분에서 연속으로만** 지운다 — 역순으로 끝난 실행이 있어도 체인이 유지된다.
+- 영수증 판정(`check`·`verify`·`export`·Stop 훅)이 한 스냅샷과 같은 서명 정책을 쓴다. Stop 훅은 체인이 깨진 영수증을 통과 근거로 쓰지 않는다.
+- `check`와 `export`가 서명 키로 체인을 검사한다. 이전에는 `check`가 서명 없이 체인만 봤다.
+- 상태 해시 범위가 다르거나 추적되지 않는 파일 내용이 해시에 없으면 `unverifiable`이다.
+- 등록된 팩은 언제나 격리 실행으로만 읽는다. `parsers.external_isolation: "none"`은 더 이상 지원하지 않는다.
+- `parism test`는 등록된 팩의 fixture를 워커 안에서 되짚는다. 팩 모듈을 메인 스레드로 가져오지 않는다.
+- 서명 키와 세션 기준선을 임시 파일에 쓴 뒤 `rename`으로 게시한다. 읽는 쪽은 완성된 값만 본다.
+
+### Fixed
+
+- `parism receipts export --format github`가 실패한 명령과 상세 사유를 이스케이프한다. 줄바꿈이 든 명령 문자열로 워크플로 명령을 주입할 수 있었다.
+- markdown 표의 이스케이프가 백슬래시를 빠뜨렸다.
+- persist 서비스 로그가 lease가 끝난 뒤에도 남았다.
+- 출력 리댁션이 켜진 상태에서 persist 서비스가 원문을 디스크에 썼다. 이제 거절한다.
+
 ## [3.0.3] - 2026-11-14
 
 ### Added

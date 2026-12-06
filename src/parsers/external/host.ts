@@ -51,6 +51,7 @@ const FN_MARKER = "__parism_fn__";
 type Request =
   | { op: "parse";  args: string[]; raw: string; ctx?: ParseContext; strict: boolean; flagValues?: Record<string, string> }
   | { op: "values"; args: string[]; flagValues: Record<string, string> }
+  | { op: "replay" }
   | { op: "call";   path: (string | number)[]; args: unknown[] };
 
 /** 워커가 계약 정규식을 워커 안에서 평가해 돌려준 결과 */
@@ -212,6 +213,11 @@ class IsolatedPackHost implements IsolatedParser {
     } catch {
       return {};
     }
+  }
+
+  /** 팩 안의 fixture를 워커 안에서 되짚는다. 팩 모듈은 메인 스레드로 가져오지 않는다. */
+  replayFixtures(): PackReplaySummary {
+    return this.request({ op: "replay" }).value as PackReplaySummary;
   }
 
   /**
@@ -376,4 +382,29 @@ export function loadIsolatedPack(
     return loadSandboxedPack(packDir, limits.timeLimitMs, capabilities, secrets);
   }
   return new IsolatedPackHost(packDir, limits);
+}
+
+/** 워커가 되짚은 fixture 결과 */
+export interface PackReplaySummary {
+  name:    string;
+  total:   number;
+  passed:  number;
+  failed:  number;
+  errored: number;
+}
+
+/** fixture 되짚기는 한 번에 여러 건을 돌리므로 호출 상한을 늘려 준다. */
+const REPLAY_TIME_LIMIT_MS = 30_000;
+
+/**
+ * 팩 안의 fixture를 워커 안에서 되짚는다. 팩 모듈을 메인 스레드로 가져오지 않는다.
+ * 샌드박스 팩은 이 경로로 되짚을 수 없다 — 호출자가 그 사실을 알려야 한다.
+ */
+export function replayIsolatedFixtures(packDir: string, limits: IsolationLimits): PackReplaySummary {
+  const host = new IsolatedPackHost(packDir, { ...limits, timeLimitMs: Math.max(limits.timeLimitMs, REPLAY_TIME_LIMIT_MS) });
+  try {
+    return host.replayFixtures();
+  } finally {
+    void host.close();
+  }
 }

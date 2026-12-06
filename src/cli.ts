@@ -92,10 +92,9 @@ export function createCli(): Command {
        * 따로 돌리면 어느 한쪽의 회귀가 안 보인다. 회귀 고리가 하나여야 한다.
        */
       const { replayDirectory, formatReport, replayRegisteredPacks } = await import("./fixtures/run.js");
-      const { loadParserPack } = await import("./cli/loader.js");
       const paths = await import("./cli/paths.js");
 
-      const packs = await replayRegisteredPacks(loadParserPack, paths.parismHome());
+      const packs = await replayRegisteredPacks(paths.parismHome());
       if (packs.results.length > 0) {
         console.log("등록된 파서 팩의 fixture:");
         for (const r of packs.results) {
@@ -124,11 +123,19 @@ export function createCli(): Command {
 
   program
     .command("add <path>")
-    .description("Register a local parser pack permanently")
-    .action(async (pathArg: string) => {
+    .description("Register a local parser pack permanently (needs --approve: the pack is not loaded before approval)")
+    .option("--approve", "Trust this pack content and record its digest", false)
+    .action(async (pathArg: string, options: { approve?: boolean }) => {
       const { addParserPack } = await import("./cli/add.js");
-      const result = await addParserPack(pathArg);
-      console.log(`Parser "${result.name}" added to ${result.installedTo}`);
+      try {
+        const result = await addParserPack(pathArg, undefined, { approve: options.approve === true });
+        console.log(`Parser "${result.name}" added to ${result.installedTo}`);
+        console.log(`  isolation: ${result.isolation}`);
+        console.log(`  approved sha256: ${result.sha256}`);
+      } catch (err) {
+        console.error(`[parism] add: ${err instanceof Error ? err.message : String(err)}`);
+        process.exitCode = 1;
+      }
     });
 
   program

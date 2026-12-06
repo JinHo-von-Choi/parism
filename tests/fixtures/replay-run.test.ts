@@ -6,14 +6,13 @@
  */
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { captureCommand } from "../../src/cli/capture.js";
 import { formatReport, loadFixtures, replayDirectory, replayRegisteredPacks } from "../../src/fixtures/run.js";
-import type { ParserPack } from "../../src/parsers/registry.js";
+import { packDigest } from "../../src/parsers/external/digest.js";
 import { createRegistry } from "../../src/parsers/index.js";
-import { z } from "zod";
 
 let dir: string;
 let work: string;
@@ -84,35 +83,49 @@ describe("replayDirectory", () => {
 });
 
 describe("replayRegisteredPacks", () => {
-  it("격리 팩은 건너뛴 사유를, 읽지 못한 팩은 오류를, fixture 있는 팩은 되짚은 결과를 낸다", async () => {
+  it("승인된 팩은 워커 안에서 되짚고, 승인 없음·내용 변경·샌드박스 팩은 사유와 함께 건너뛴다", async () => {
     const home = mkdtempSync(path.join(tmpdir(), "parism-fx-home-"));
+    const packs = path.join(home, "packs");
+    const write = (name: string, fixtures: string): string => {
+      const dir = path.join(packs, name);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(path.join(dir, "parser.js"), `
+        export default {
+          name: ${JSON.stringify(name)},
+          parse: (raw) => ({ words: raw.trim().split(/\\s+/) }),
+          schema: { safeParse: () => ({ success: true }) },
+          fixtures: ${fixtures},
+        };
+      `);
+      return dir;
+    };
+    const good    = write("good", `[ { input: "a b\\n", args: [], expected: { words: ["a", "b"] } }, { input: "c\\n", args: [], expected: { words: ["x"] } } ]`);
+    const empty   = write("empty", `[]`);
+    const changed = write("changed", `[]`);
+    const sandbox = write("sandbox", `[]`);
+    writeFileSync(path.join(sandbox, "parser.wasm"), "\0asm");
+    const unapproved = write("unapproved", `[]`);
+
+    const approved = (dir: string) => ({ path: dir, addedAt: "2026-01-01T00:00:00Z", isolation: "worker", approved: { sha256: packDigest(dir), at: "2026-01-01T00:00:00Z" } });
     writeFileSync(path.join(home, "registry.json"), JSON.stringify({
-      isolated: { path: "/x", isolation: "worker" },
-      broken:   { path: "/nonexistent" },
-      empty:    { path: "/empty" },
-      good:     { path: "/good" },
+      good:       approved(good),
+      empty:      approved(empty),
+      changed:    approved(changed),
+      sandbox:    approved(sandbox),
+      unapproved: { path: unapproved, addedAt: "2026-01-01T00:00:00Z" },
     }));
-    const good: ParserPack = {
-      name: "good", commands: ["echo"], version: "1.0.0",
-      schema: z.object({ words: z.array(z.string()) }),
-      parse: (raw: string) => ({ words: raw.trim().split(/\s+/) }),
-      fixtures: [
-        { input: "a b\n", args: [], expected: { words: ["a", "b"] } },
-        { input: "c\n", args: [], expected: { words: ["x"] } },
-      ],
-    } as unknown as ParserPack;
-    const report = await replayRegisteredPacks(async p => {
-      if (p === "/good") return good;
-      if (p === "/empty") return { ...good, fixtures: [] } as unknown as ParserPack;
-      throw new Error("no such pack");
-    }, home);
+    /** 승인 뒤 내용을 바꾼다. */
+    writeFileSync(path.join(changed, "parser.js"), `export default { name: "changed", parse: () => ({}), schema: { safeParse: () => ({ success: true }) }, fixtures: [] };`);
+
+    const report = await replayRegisteredPacks(home);
     const by = Object.fromEntries(report.results.map(r => [r.name, r]));
-    expect(by.isolated).toMatchObject({ status: "not_replayable" });
-    expect(by.broken).toMatchObject({ status: "not_replayable", reason: expect.stringContaining("no such pack") });
-    expect(by.empty).toMatchObject({ status: "no_fixtures" });
     expect(by.good).toMatchObject({ status: "replayed", total: 2, passed: 1, failed: 1 });
+    expect(by.empty).toMatchObject({ status: "no_fixtures" });
+    expect(by.changed).toMatchObject({ status: "not_replayable", reason: expect.stringContaining("changed since it was approved") });
+    expect(by.sandbox).toMatchObject({ status: "not_replayable", reason: expect.stringContaining("샌드박스") });
+    expect(by.unapproved).toMatchObject({ status: "not_replayable", reason: expect.stringContaining("not approved") });
     expect(report.failed).toBe(1);
-    expect(report.skipped).toBe(3);
+    expect(report.skipped).toBe(4);
     rmSync(home, { recursive: true, force: true });
   });
 });

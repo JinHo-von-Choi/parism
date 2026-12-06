@@ -101,6 +101,47 @@ jobs:
       - name: Test ${{ matrix.crate }}
         run: cargo test --manifest-path crates/${{ matrix.crate }}/Cargo.toml
 
+  # 외부 파서 샌드박스 통합 시험.
+  # 바이너리와 게스트 컴포넌트가 없으면 시험이 **건너뛰므로** 여기서 직접 만든다.
+  # 건너뛴 통과는 통과가 아니다 — PARISM_REQUIRE_SANDBOX=1로 건너뛰기를 실패로 바꾼다.
+  sandbox:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - name: Install wasm-tools
+        uses: taiki-e/install-action@wasm-tools
+
+      - name: Build sandbox binary
+        run: cargo build --release --manifest-path crates/parism-sandbox/Cargo.toml
+
+      - name: Build sandbox guest component
+        run: node scripts/build-sandbox-guest.mjs
+
+      - name: Sandbox integration tests (no skip)
+        env:
+          PARISM_SANDBOX_BIN: ${{ github.workspace }}/crates/parism-sandbox/target/release/parism-sandbox
+          PARISM_REQUIRE_SANDBOX: "1"
+        run: npx vitest run tests/parsers/external-sandbox.test.ts
+
   platform:
     runs-on: ${{ matrix.os }}
 

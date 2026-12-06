@@ -17,10 +17,11 @@
 
 import { spawn }                                        from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { closeSync, createReadStream, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { createReadStream, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path                                             from "node:path";
 import { buildExecArgs }                                from "./policy.js";
 import { realPathOf }                                   from "../utils/fs-path.js";
+import { withFileLock }                                 from "../utils/file-lock.js";
 
 /** 영수증에 싣는 결과 요약. 파서가 시험·진단 보고서를 낸 실행에만 있다. */
 export type ReceiptSummary =
@@ -418,20 +419,8 @@ export interface ReceiptSnapshot {
   anchor?:  ChainAnchor;
 }
 
-/** 이 시간이 넘게 남은 잠금은 낡은 것으로 보고 가져온다. */
-const LOCK_STALE_MS = 5_000;
-/** 잠금을 기다리는 최대 시간. */
-const LOCK_WAIT_MS = 2_000;
-
-/** 동기 대기. 잠금을 기다리는 동안만 쓴다. */
-const SLEEP_SLOT = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
-function sleepSync(ms: number): void {
-  Atomics.wait(SLEEP_SLOT, 0, 0, ms);
-}
-
 /** 줄 단위 JSON 파일에 영수증을 남긴다. 결과 본문은 남기지 않는다. */
-export class ReceiptStore {
-  readonly file: string;
+export class ReceiptStore {  readonly file: string;
   private readonly lockFile:   string;
   private readonly anchorFile: string;
 
@@ -552,27 +541,7 @@ export class ReceiptStore {
 
   /** 읽기·수정·쓰기를 직렬화한다. 잠금이 낡으면 가져온다. */
   private withLock<T>(fn: () => T): T {
-    const deadline = Date.now() + LOCK_WAIT_MS;
-    for (;;) {
-      try {
-        closeSync(openSync(this.lockFile, "wx", 0o600));
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-        try {
-          if (Date.now() - statSync(this.lockFile).mtimeMs > LOCK_STALE_MS) { unlinkSync(this.lockFile); continue; }
-        } catch {
-          continue;
-        }
-        if (Date.now() >= deadline) throw new Error(`the receipt store ${this.file} is locked by another process`, { cause: err });
-        sleepSync(5);
-      }
-    }
-    try {
-      return fn();
-    } finally {
-      try { unlinkSync(this.lockFile); } catch { /** 이미 없다. */ }
-    }
+    return withFileLock(this.lockFile, fn);
   }
 }
 

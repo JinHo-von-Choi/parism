@@ -1,17 +1,16 @@
-import { existsSync, readFileSync } from "node:fs";
-import { join }                     from "node:path";
 import type { ParserRegistry }      from "../parsers/registry.js";
 import type { PrismParsersConfig, ExternalCapabilityConfig } from "../config/loader.js";
 import { EXTERNAL_PARSER_DEFAULTS } from "../config/loader.js";
 import { loadIsolatedPack }         from "../parsers/external/host.js";
-import { loadParserPack }           from "./loader.js";
+import { isSandboxPack }            from "../parsers/external/sandboxed.js";
+import { resolveSandboxBinary }     from "../parsers/external/sandbox.js";
 import { isValidPackName, invalidPackNameMessage } from "./paths.js";
+import { readPackRegistry, verifyPackApproval }    from "./pack-registry.js";
 
 /**
  * 외부 파서 로드 옵션. 지정하지 않은 값은 EXTERNAL_PARSER_DEFAULTS를 따른다.
- * isolation     -- worker: 팩마다 워커 스레드에서 읽고 실행한다. none: 서버 스레드에서 읽고 실행한다.
- * timeLimitMs   -- worker일 때 호출 한 번의 시간 상한
- * memoryLimitMb -- worker일 때 워커 힙 상한
+ * timeLimitMs   -- 호출 한 번의 시간 상한
+ * memoryLimitMb -- 워커 힙 상한
  */
 export interface ExternalParserOptions {
   isolation?:     "worker" | "none";
@@ -33,26 +32,23 @@ export function externalParserOptions(parsers: PrismParsersConfig | undefined): 
 
 /**
  * ~/.parism/registry.json을 읽고 등록된 외부 파서를 레지스트리에 로드한다.
- * 기본은 워커 격리다. 팩 모듈은 워커에서만 실행되고 레지스트리에는 계약 선언과 실행 대리만 등록된다.
- * 이름 형식이 맞지 않는 항목과 로드 실패한 파서는 건너뛰고 경고 출력. 반환값: 성공 로드 수.
+ *
+ * 승인이 없거나 승인 뒤 내용이 바뀐 팩은 로드하지 않는다. 팩은 언제나 격리 실행으로만 읽는다 —
+ * `external_isolation: "none"`은 더 이상 지원하지 않는다. 이름 형식이 맞지 않는 항목과
+ * 로드 실패한 파서는 건너뛰고 경고 출력. 반환값: 성공 로드 수.
  */
 export async function loadExternalParsers(
   parismHome: string,
   registry:   ParserRegistry,
   options:    ExternalParserOptions = {},
 ): Promise<number> {
-  const registryPath = join(parismHome, "registry.json");
-  if (!existsSync(registryPath)) return 0;
+  const entries = readPackRegistry(parismHome);
+  if (Object.keys(entries).length === 0) return 0;
 
-  let entries: Record<string, { path: string }>;
-  try {
-    entries = JSON.parse(readFileSync(registryPath, "utf-8"));
-  } catch {
-    return 0;
+  if (options.isolation === "none") {
+    console.warn("[parism] parsers.external_isolation: \"none\" is no longer supported; registered packs always run isolated");
   }
-
-  const isolation = options.isolation ?? EXTERNAL_PARSER_DEFAULTS.external_isolation;
-  const limits    = {
+  const limits = {
     timeLimitMs:   options.timeLimitMs   ?? EXTERNAL_PARSER_DEFAULTS.external_time_limit_ms,
     memoryLimitMb: options.memoryLimitMb ?? EXTERNAL_PARSER_DEFAULTS.external_memory_limit_mb,
   };
@@ -73,11 +69,17 @@ export async function loadExternalParsers(
       console.warn(`[parism] Skipped parser entry in registry.json: ${invalidPackNameMessage(name)}`);
       continue;
     }
+    const approval = verifyPackApproval(entry);
+    if (!approval.ok) {
+      console.warn(`[parism] Skipped parser "${name}": ${approval.reason}`);
+      continue;
+    }
+    if (isSandboxPack(entry.path) && resolveSandboxBinary() === undefined) {
+      console.warn(`[parism] Skipped parser "${name}": it has parser.wasm but the sandbox binary is not available (set PARISM_SANDBOX_BIN or build crates/parism-sandbox)`);
+      continue;
+    }
     try {
-      if (isolation === "worker") {
-        registry.registerIsolated(loadIsolatedPack(entry.path, limits, capabilities, secrets));
-      }
-      else                        registry.registerPack(await loadParserPack(entry.path));
+      registry.registerIsolated(loadIsolatedPack(entry.path, limits, capabilities, secrets));
       loaded++;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

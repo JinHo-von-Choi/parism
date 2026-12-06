@@ -44,6 +44,10 @@ if (!ready) {
     "[parism] 외부 파서 샌드박스 시험을 건너뛴다 — 게스트 컴포넌트와 샌드박스 바이너리가 없다.\n" +
     "만드는 방법: cargo build --release --manifest-path crates/parism-sandbox/Cargo.toml && node scripts/build-sandbox-guest.mjs",
   );
+  /** CI는 건너뛰면 실패로 본다 — 비교할 것이 없어서 통과하는 게 가장 위험하다. */
+  if (process.env.PARISM_REQUIRE_SANDBOX === "1") {
+    throw new Error("PARISM_REQUIRE_SANDBOX=1 but the sandbox binary or guest component is missing");
+  }
 }
 
 describe("외부 파서 샌드박스", () => {
