@@ -1,19 +1,20 @@
-import { McpServer, type CallToolResult, type ToolAnnotations } from "@modelcontextprotocol/server";
+import { McpServer, type CallToolResult, type ServerContext, type ToolAnnotations } from "@modelcontextprotocol/server";
 import { z }            from "zod";
 import { realpathSync } from "node:fs";
 import path            from "node:path";
 import type { PrismConfig }    from "./config/loader.js";
-import { DEFAULT_MCP }         from "./config/loader.js";
+import { DEFAULT_MCP, DEFAULT_TASKS } from "./config/loader.js";
 import type { ParserRegistry } from "./parsers/registry.js";
 import { createRegistry }      from "./parsers/index.js";
 import { ParismEngine }        from "./facade/engine.js";
 import { PACKAGE_VERSION }     from "./version.js";
 import { PROJECTION_SHAPE, BUDGET_SHAPE } from "./engine/projection.js";
-import { MAX_TASK_WAIT_MS }             from "./engine/tasks.js";
+import { DEFAULT_TASK_RETENTION, MAX_TASK_WAIT_MS } from "./engine/tasks.js";
 import { MAX_LEASE_MS }                 from "./engine/services.js";
 import { isBuildProfile }               from "./engine/policy.js";
 import type { ResponseEnvelope }        from "./types/envelope.js";
 import type { RunOptions }              from "./facade/envelope.js";
+import { TasksExtension }               from "./mcp/tasks-extension.js";
 
 export { PACKAGE_VERSION };
 
@@ -345,8 +346,15 @@ export function createServer(config: PrismConfig, registry: ParserRegistry): Mcp
     return reply(JSON.stringify(body), body, !lookup.found);
   };
 
+  const tasks = new TasksExtension(engine, {
+    runningTtlMs:  (config.tasks ?? DEFAULT_TASKS).timeout_ms,
+    finishedTtlMs: DEFAULT_TASK_RETENTION.finishedTtlMs,
+    toResult:      replyEnvelope,
+  });
+  tasks.register(server);
+
   /** run 한 번. 태스크·서비스 시작과 페이지 읽기도 여기서 고른다. */
-  const runTool = async (input: Partial<RunInput>): Promise<CallToolResult> => {
+  const runTool = async (input: Partial<RunInput>, ctx: ServerContext): Promise<CallToolResult> => {
     if (input.task_id !== undefined) return taskReply(input.task_id, input.wait_ms ?? 0, input.cancel === true);
     const cmd  = input.cmd ?? "";
     const opts = runOptionsOf(input);
@@ -368,6 +376,8 @@ export function createServer(config: PrismConfig, registry: ParserRegistry): Mcp
             ...(input.persist !== undefined && { persist: input.persist }),
           });
       if (!started.started) return replyEnvelope(started.envelope);
+      /** Tasks 확장을 선언한 클라이언트에는 핸들로 돌려준다. 선언하지 않은 클라이언트는 봉투를 받는다. */
+      if (input.mode === "task" && tasks.declares(ctx)) return tasks.handle(started.task);
       return reply(withCwdBanner(started.task.cwd, { task: started.task }), { task: started.task });
     }
     return replyEnvelope(await engine.run(cmd, opts));
@@ -382,13 +392,13 @@ export function createServer(config: PrismConfig, registry: ParserRegistry): Mcp
       description: `${runDescription} mode starts tasks and services; task_id reads or stops them.`,
       inputSchema: z.object(coreRunShape()),
       annotations: runAnnotations(config),
-    }, async (input) => {
+    }, async (input, ctx) => {
       const expanded = expandCoreRun(input as Record<string, unknown>);
       if (!expanded.ok) {
         const body = { ok: false, failure: { kind: "config", reason: "invalid_input", message: expanded.message } };
         return reply(JSON.stringify(body), body, true);
       }
-      return runTool(expanded.value);
+      return runTool(expanded.value, ctx);
     });
   } else {
     server.registerTool("run", {
