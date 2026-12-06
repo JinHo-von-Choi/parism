@@ -6,14 +6,14 @@
  * 지금처럼 { task: ... } 봉투를 받는다.
  *
  * 태스크 상태는 엔진이 보관한다. 여기서는 엔진 스냅숏을 확장 와이어 모양으로 옮길 뿐이고,
- * 식별자는 엔진의 task_id를 그대로 쓴다.
+ * 식별자는 엔진의 task_id를 그대로 쓴다. 서비스는 핸들로 내보낸 적이 없으므로 tasks/* 로 받지 않는다.
  *
  * 작성자: 최진호
  * 작성일: 2026-12-06
  */
 
-import { CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS, ProtocolError } from "@modelcontextprotocol/server";
-import type { CallToolResult, McpServer, ServerContext }      from "@modelcontextprotocol/server";
+import { CLIENT_CAPABILITIES_META_KEY, INVALID_PARAMS, MissingRequiredClientCapabilityError, PROTOCOL_VERSION_META_KEY, ProtocolError } from "@modelcontextprotocol/server";
+import type { CallToolResult, McpServer, ServerContext } from "@modelcontextprotocol/server";
 import { z }                                                  from "zod";
 import type { ParismEngine }                                  from "../facade/engine.js";
 import type { TaskSnapshot }                                  from "../engine/tasks.js";
@@ -24,13 +24,21 @@ export const TASKS_EXTENSION_ID = "io.modelcontextprotocol/tasks";
 /** 클라이언트에게 권하는 폴링 간격(ms). */
 const POLL_INTERVAL_MS = 1_000;
 
+/** SDK가 결과에 붙이는 _meta(serverInfo 등)를 위해 남겨 두는 바이트. */
+const SDK_META_RESERVE = 256;
+
+/** 결과 봉투를 줄일 때 쓰는 최소 예산. 이보다 작으면 봉투가 비어 버리므로 바닥을 둔다. */
+const MIN_RESULT_BUDGET = 1_024;
+
 export interface TasksExtensionOptions {
-  /** 실행 중인 태스크가 엔진에서 끝나는 시간(ms). 실행 중 ttlMs의 기준이다. */
+  /** 실행 중인 태스크가 엔진에서 끝나는 시간(ms). 0은 무제한이라 ttlMs가 null이 된다. */
   runningTtlMs:  number;
-  /** 끝난 태스크의 결과를 엔진이 보관하는 시간(ms). 끝난 뒤 ttlMs의 기준이다. */
+  /** 끝난 태스크의 결과를 엔진이 보관하는 시간(ms). */
   finishedTtlMs: number;
-  /** 태스크 결과 봉투를 그 요청의 tools/call 결과로 바꾸는 함수. */
-  toResult:      (envelope: ResponseEnvelope) => CallToolResult;
+  /** 이 서버의 응답 상한(바이트). 없으면 상한을 적용하지 않는다. */
+  maxResponseBytes: number | undefined;
+  /** 태스크 결과 봉투를 그 요청의 tools/call 결과로 바꾸는 함수. maxBytes는 이 결과에 쓸 수 있는 상한이다. */
+  toResult:      (envelope: ResponseEnvelope, maxBytes: number | undefined) => CallToolResult;
 }
 
 /**
@@ -47,7 +55,7 @@ export type TaskHandle = CallToolResult & {
   status:         ExtensionTaskStatus;
   createdAt:      string;
   lastUpdatedAt:  string;
-  ttlMs:          number;
+  ttlMs:          number | null;
   pollIntervalMs: number;
 };
 
@@ -57,7 +65,7 @@ export type TaskView = {
   status:         ExtensionTaskStatus;
   createdAt:      string;
   lastUpdatedAt:  string;
-  ttlMs:          number;
+  ttlMs:          number | null;
   pollIntervalMs: number;
   result?:        CallToolResult;
 };
@@ -70,11 +78,16 @@ export class TasksExtension {
 
   /**
    * 이 요청을 보낸 클라이언트가 확장 능력을 선언했는지.
-   * 능력은 요청마다 실리는 값이라 세션 상태를 보지 않는다. 2025-era 요청에는 봉투가 없어서 항상 false다.
+   * 능력은 요청마다 실리는 값이라 세션 상태를 보지 않는다.
+   * 2025-era 연결은 봉투를 검사하지 않고 봉투가 없어도 요청을 받으므로, 봉투의 프로토콜 판본이
+   * 2025 판본이면 선언이 있어도 확장을 켜지 않는다. 이 확장은 2025-11-25에 정의되어 있지 않다.
    */
   declares(ctx: ServerContext | undefined): boolean {
-    const envelope     = ctx?.mcpReq.envelope as Record<string, unknown> | undefined;
-    const capabilities = envelope?.[CLIENT_CAPABILITIES_META_KEY] as { extensions?: Record<string, unknown> } | undefined;
+    const envelope = ctx?.mcpReq.envelope as Record<string, unknown> | undefined;
+    if (envelope === undefined) return false;
+    const revision = envelope[PROTOCOL_VERSION_META_KEY];
+    if (typeof revision !== "string" || revision.startsWith("2025-")) return false;
+    const capabilities = envelope[CLIENT_CAPABILITIES_META_KEY] as { extensions?: Record<string, unknown> } | undefined;
     return capabilities?.extensions?.[TASKS_EXTENSION_ID] !== undefined;
   }
 
@@ -109,52 +122,73 @@ export class TasksExtension {
     server.server.setRequestHandler("tasks/update", { params, result }, (given, ctx) => {
       this.requireDeclared(ctx);
       this.lookup(given.taskId);
+      /** inputResponses는 SDK가 params에서 뽑아 문맥으로 넘긴다. 없으면 요청 형식이 잘못된 것이다. */
+      if (ctx.mcpReq.inputResponses === undefined) {
+        throw new ProtocolError(INVALID_PARAMS, "tasks/update requires inputResponses");
+      }
       return { resultType: "complete" };
     });
 
     server.server.setRequestHandler("tasks/cancel", { params, result }, (given, ctx) => {
       this.requireDeclared(ctx);
-      const lookup = this.engine.taskCancel(given.taskId);
-      if (!lookup.found) throw new ProtocolError(INVALID_PARAMS, lookup.message);
+      /** 서비스를 멈추지 않도록, 취소 전에 명령 태스크인지부터 확인한다. */
+      this.lookup(given.taskId);
+      this.engine.taskCancel(given.taskId);
       return { resultType: "complete" };
     });
   }
 
-  /** 확장을 선언하지 않은 클라이언트의 tasks/* 요청은 invalid params로 거절한다. */
+  /** 확장을 선언하지 않은 클라이언트의 tasks/* 요청은 필요한 능력을 알리며 거절한다. */
   private requireDeclared(ctx: ServerContext): void {
     if (!this.declares(ctx)) {
-      throw new ProtocolError(INVALID_PARAMS, `the client did not declare ${TASKS_EXTENSION_ID} on this request`);
+      throw new MissingRequiredClientCapabilityError(
+        { requiredCapabilities: { extensions: { [TASKS_EXTENSION_ID]: {} } } },
+        `this request needs the ${TASKS_EXTENSION_ID} extension in its clientCapabilities`,
+      );
     }
   }
 
-  /** 모르는 식별자는 invalid params로 거절한다. */
+  /** 모르는 식별자와 서비스 식별자는 invalid params로 거절한다. */
   private lookup(taskId: string): TaskSnapshot {
     const lookup = this.engine.taskStatus(taskId);
     if (!lookup.found) throw new ProtocolError(INVALID_PARAMS, lookup.message);
+    if (lookup.task.service !== undefined) {
+      throw new ProtocolError(INVALID_PARAMS, `'${taskId}' is a service, not a task handle; read it with run({ task_id })`);
+    }
     return lookup.task;
   }
 
   private view(task: TaskSnapshot): TaskView {
     const createdAt     = task.started_at;
     const lastUpdatedAt = new Date(Date.parse(createdAt) + task.elapsed_ms).toISOString();
-    const base = {
+    const outer: Omit<TaskView, "result"> = {
       taskId:         task.task_id,
+      status:         task.state === "running" ? "working" : task.state === "cancelled" ? "cancelled" : "completed",
       createdAt,
       lastUpdatedAt,
-      ttlMs:          this.remainingTtl(task),
+      ttlMs:          this.ttl(task),
       pollIntervalMs: POLL_INTERVAL_MS,
     };
-    if (task.state === "running")   return { ...base, status: "working" };
-    if (task.state === "cancelled") return { ...base, status: "cancelled" };
-    return { ...base, status: "completed", ...(task.result && { result: this.opts.toResult(task.result) }) };
+    if (outer.status !== "completed" || !task.result) return outer;
+    return { ...outer, result: this.embeddedResult(task, outer) };
   }
 
-  /** 엔진이 이 태스크를 아직 들고 있을 남은 시간(ms). */
-  private remainingTtl(task: TaskSnapshot): number {
-    const created  = Date.parse(task.started_at);
-    const deadline = task.state === "running"
-      ? created + this.opts.runningTtlMs
-      : created + task.elapsed_ms + this.opts.finishedTtlMs;
-    return Math.max(0, deadline - Date.now());
+  /**
+   * 생성 시점부터 만료까지의 기간(ms). 남은 시간이 아니라 기간이라 조회마다 같은 값이 나온다.
+   * 실행 중에는 엔진의 실행 시간 제한이 만료 시점이고, 끝난 뒤에는 끝난 시각에 보관 기간을 더한 시점이다.
+   * 실행 시간 제한이 무제한이면 만료 시점이 없으므로 null이다.
+   */
+  private ttl(task: TaskSnapshot): number | null {
+    if (task.state === "running") return this.opts.runningTtlMs > 0 ? this.opts.runningTtlMs : null;
+    return task.elapsed_ms + this.opts.finishedTtlMs;
+  }
+
+  /** 태스크 필드까지 합쳐 서버 상한을 넘지 않도록 결과 봉투를 줄여서 싣는다. */
+  private embeddedResult(task: TaskSnapshot, outer: Omit<TaskView, "result">): CallToolResult {
+    const envelope = task.result!;
+    const max      = this.opts.maxResponseBytes;
+    if (max === undefined) return this.opts.toResult(envelope, undefined);
+    const overhead = Buffer.byteLength(JSON.stringify({ resultType: "complete", ...outer }), "utf8") + SDK_META_RESERVE;
+    return this.opts.toResult(envelope, Math.max(MIN_RESULT_BUDGET, max - overhead));
   }
 }

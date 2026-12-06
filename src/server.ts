@@ -347,9 +347,10 @@ export function createServer(config: PrismConfig, registry: ParserRegistry): Mcp
   };
 
   const tasks = new TasksExtension(engine, {
-    runningTtlMs:  (config.tasks ?? DEFAULT_TASKS).timeout_ms,
-    finishedTtlMs: DEFAULT_TASK_RETENTION.finishedTtlMs,
-    toResult:      replyEnvelope,
+    runningTtlMs:     (config.tasks ?? DEFAULT_TASKS).timeout_ms,
+    finishedTtlMs:    DEFAULT_TASK_RETENTION.finishedTtlMs,
+    maxResponseBytes: maxResponse,
+    toResult:         (envelope, budget) => makeResponder(budget).replyEnvelope(envelope),
   });
   tasks.register(server);
 

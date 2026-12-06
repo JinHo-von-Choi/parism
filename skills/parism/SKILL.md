@@ -108,6 +108,7 @@ Fix loop:
 - Server: `{ "command": "npm run dev", "mode": "service", "options": { "ready_port": 5173 } }` (or `ready_pattern: "Local:"`) answers once the server is ready. It is stopped when `lease_ms` (at most 5 minutes) runs out. Then test it with `curl` in another `run`, and cancel it when you are done.
 - Start one task per job. When all task slots are taken, a start fails with `task_slots_full`. Wait for a running task instead of starting the same one again.
 - A client that declares the MCP Tasks extension (`io.modelcontextprotocol/tasks`) on the request gets a task handle (`resultType: "task"`, `taskId`) instead of `task.task_id`. Poll `tasks/get` with that `taskId` until `status` is `completed` or `cancelled`; the final result is in `result`. Stop it with `tasks/cancel`.
+- The handle is only issued on a 2026-07-28 connection, and only a command task gets one. A service id (`svc_…`) is refused by `tasks/*`, so read it with `{ "task_id": "..." }` instead.
 
 ## 6. When a call is refused
 

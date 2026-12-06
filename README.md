@@ -127,7 +127,8 @@ Node.js 20 이상이 필요합니다.
 - 서비스는 `ready_port`나 `ready_pattern`으로 준비를 확인하고, `lease_ms`(최대 5분)가 지나면 종료합니다.
 - `persist` 서비스는 출력을 로그 파일에 남기고 lease가 끝나면 지웁니다. 출력 리댁션이 켜져 있으면 거절하며, 호스트 설정 `tasks.allow_persistent_raw_logs`로 허용합니다.
 - 동시에 `tasks.max_concurrency`(기본 2)개까지 실행합니다. 슬롯이 차면 `task_slots_full`입니다.
-- 요청별 능력으로 MCP Tasks 확장(`io.modelcontextprotocol/tasks`)을 선언한 클라이언트에는 `mode: "task"`가 `{ task: ... }` 봉투 대신 태스크 핸들(`resultType: "task"`, `taskId`)을 돌려줍니다. `tasks/get`으로 상태와 최종 결과(`result`)를 읽고 `tasks/cancel`로 중지합니다. 선언하지 않은 클라이언트는 봉투를 그대로 받습니다.
+- 요청별 능력으로 MCP Tasks 확장(`io.modelcontextprotocol/tasks`)을 선언한 클라이언트에는 `mode: "task"`가 `{ task: ... }` 봉투 대신 태스크 핸들(`resultType: "task"`, `taskId`)을 돌려줍니다. `tasks/get`으로 상태와 최종 결과(`result`)를 읽고 `tasks/cancel`로 중지합니다. 핸들은 2026-07-28 연결에만 나갑니다.
+- 선언하지 않은 클라이언트는 봉투를 그대로 받고, `tasks/*`를 보내면 필요한 능력을 알리며 `-32021`로 거절됩니다. 서비스 식별자(`svc_`)는 `tasks/*`로 받지 않으니 `run({ task_id })`로 읽습니다. `tasks/get`의 결과는 `mcp.max_response_bytes` 안으로 줄어듭니다.
 
 ## 실패
 
