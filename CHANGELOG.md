@@ -32,6 +32,7 @@
 - 등록된 팩은 언제나 격리 실행으로만 읽는다. `parsers.external_isolation: "none"`은 더 이상 지원하지 않는다.
 - `parism test`는 등록된 팩의 fixture를 워커 안에서 되짚는다. 팩 모듈을 메인 스레드로 가져오지 않는다.
 - 서명 키와 세션 기준선을 임시 파일에 쓴 뒤 `rename`으로 게시한다. 읽는 쪽은 완성된 값만 본다.
+- 프로덕션 의존성에서 쓰지 않는 `@modelcontextprotocol/client`·`@modelcontextprotocol/core`·`@modelcontextprotocol/node`를 뺐다. `package.json`에 두 번 들어가 있던 `@modelcontextprotocol/server`를 한 항목으로 합쳤다.
 
 ### Fixed
 

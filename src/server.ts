@@ -64,7 +64,7 @@ function replyBytes(result: CallToolResult): number {
  *   2. 그래도 넘으면 파싱 가능한 오류 봉투로 바꾼다. JSON을 중간에서 자르지 않는다 —
  *      자르면 클라이언트가 파싱할 수 없다.
  *
- * 적용 경로: `run`, `task`, 실험적 `tasks/result`, `query_result`, full 표면의 결과 조회.
+ * 적용 경로: `run`, `task`, `query_result`, full 표면의 결과 조회.
  */
 export function fitReply(result: CallToolResult, maxBytes: number | undefined): CallToolResult {
   if (maxBytes === undefined) return result;
@@ -210,7 +210,7 @@ function runAnnotations(config: PrismConfig): ToolAnnotations {
   return { readOnlyHint: !build, destructiveHint: build, idempotentHint: false, openWorldHint: true };
 }
 
-/** run과 run_task가 함께 받는 명령 입력 */
+/** run이 받는 명령 입력 */
 function commandShape() {
   return {
     command:     z.string().optional().describe("One command line, e.g. \"git log --oneline -5\" or \"ps aux | grep node\". Use this or cmd+args."),
