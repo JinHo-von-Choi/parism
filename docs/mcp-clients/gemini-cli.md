@@ -36,7 +36,7 @@ gemini mcp add parism node /path/to/parism/dist/index.js --cwd /path/to/parism
 
 ## 주의사항
 
-Gemini CLI 는 MCP 프로토콜 버전에 민감하다. Parism 의 `@modelcontextprotocol/sdk` 버전이 현재 사용 중인 Gemini CLI 와 호환되는지 사전에 확인한다.
+Gemini CLI 는 MCP 프로토콜 버전에 민감하다. Parism 은 2025-era와 2026-07-28을 모두 받는다. 현재 사용 중인 Gemini CLI 가 어느 시대를 말하는지 사전에 확인한다.
 
 ## 참고
 

@@ -9,6 +9,15 @@
 
 ### Added
 
+- MCP SDK를 v2(`@modelcontextprotocol/server` 2.4.0)로 올렸다. stdio는 `serveStdio`가 연결마다 시대를 정하고 2025-era(`initialize`)와 2026-07-28(`server/discover`)을 모두 받는다.
+- 두 시대 통신 시험(`tests/server-eras.test.ts`): 메모리 전송 2025-era, `createMcpHandler` + 고정 2026-07-28 클라이언트, stdio 자식 프로세스의 양쪽 시작 교환.
+
+### Removed
+
+- MCP 태스크 확장(`tasks.mcp_extension`, `run_task` 도구)을 뺐다. v2가 experimental 태스크 가로채기를 삭제했고, parism의 태스크·서비스는 `run(mode: "task")` + `task_id`로 그대로 쓴다.
+
+### Added
+
 - 실행 영수증에 **실행 시작 시점의 작업 공간 상태**(`workspace_before`)를 싣는다. 실행 도중 상태가 바뀌면 그 영수증은 `unverifiable`이다 — 바뀌기 전 시험의 통과가 바뀐 뒤 상태에 붙지 않는다.
 - 영수증 파일 밖에 **신뢰 위치**(앵커)를 남긴다. 첫 줄의 `prev`, 마지막 줄의 해시, 줄 수를 대조해 끝부분 삭제·앞부분 교체·외부 추가를 잡는다.
 - `parism add`에 `--approve`가 필요하다. 승인 없이는 팩을 읽지 않고 거절하며, 승인하면 내용 해시·실행 방식(`worker`/`sandbox`)을 `registry.json`에 남긴다. 시작 시 로더는 승인 해시와 지금 내용을 대조한다.

@@ -1,5 +1,4 @@
-import { McpServer }    from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
+import { McpServer, type CallToolResult, type ToolAnnotations } from "@modelcontextprotocol/server";
 import { z }            from "zod";
 import { realpathSync } from "node:fs";
 import path            from "node:path";
@@ -203,17 +202,6 @@ export async function buildPagedResult(
   return JSON.stringify(result, null, 2);
 }
 
-/** MCP 태스크 확장 어댑터 모듈(src/mcp/task-extension.ts)의 모양 */
-export type TaskExtensionModule = typeof import("./mcp/task-extension.js");
-
-/**
- * 설정에서 태스크 확장을 켰을 때만 어댑터 모듈을 불러온다.
- * 꺼져 있으면 MCP SDK의 experimental 코드를 불러오지 않는다.
- */
-export async function loadTaskExtension(config: PrismConfig): Promise<TaskExtensionModule | undefined> {
-  return config.tasks?.mcp_extension === true ? import("./mcp/task-extension.js") : undefined;
-}
-
 const READ_ONLY: ToolAnnotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 
 /** run의 annotations. readonly 프로필은 조회 명령만 허용하므로 읽기 전용이다. 네트워크 명령(curl, ping)이 있어 open world다. */
@@ -339,37 +327,16 @@ function expandCoreRun(input: Record<string, unknown>): { ok: true; value: Parti
  * MCP 서버를 만든다. mcp.surface가 core면 run, query_result, describe 세 도구를,
  * full이면 이전 판의 아홉 도구(run, task, query_result, compare_results, fetch_result, explain_result, run_paged, describe, dry_run)를 등록한다.
  */
-export function createServer(config: PrismConfig, registry: ParserRegistry, taskExtension?: TaskExtensionModule): McpServer {
+export function createServer(config: PrismConfig, registry: ParserRegistry): McpServer {
   const engine    = new ParismEngine(config, registry);
   const surface   = (config.mcp ?? DEFAULT_MCP).surface;
   const maxResponse = (config.mcp ?? DEFAULT_MCP).max_response_bytes ?? DEFAULT_MCP.max_response_bytes;
   /** 이 서버의 응답 조립기. 상한은 직렬화한 응답 전체에 걸린다. */
   const { reply, replyEnvelope } = makeResponder(maxResponse);
-  /**
-   * 태스크 확장은 tasks.mcp_extension이 켜져 있고 호출자가 어댑터 모듈을 넘겼을 때만 붙는다.
-   * 어댑터는 MCP SDK의 experimental API를 쓰므로 필요할 때만 불러오게 호출자가 넘긴다(loadTaskExtension).
-   */
-  const extension = config.tasks?.mcp_extension === true && taskExtension
-    ? { module: taskExtension, parts: taskExtension.createTaskExtensionParts(engine) }
-    : undefined;
-
   const server = new McpServer(
     { name: "parism", version: PACKAGE_VERSION },
-    {
-      instructions: MCP_INSTRUCTIONS,
-      ...(extension && {
-        capabilities:     extension.module.TASK_CAPABILITIES,
-        taskStore:        extension.parts.taskStore,
-        taskMessageQueue: extension.parts.taskMessageQueue,
-      }),
-    },
+    { instructions: MCP_INSTRUCTIONS },
   );
-
-  if (extension) {
-    extension.module.registerRunTask(server, engine, extension.parts.taskStore, commandShape(), envelope => withCwdBanner(envelope.cwd, envelope), {
-      fitResult: result => fitReply(result, maxResponse),
-    });
-  }
 
   /** 태스크·서비스 조회 결과 */
   const taskReply = async (taskId: string, waitMs: number, cancel: boolean): Promise<CallToolResult> => {
@@ -413,7 +380,7 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
   if (surface === "core") {
     server.registerTool("run", {
       description: `${runDescription} mode starts tasks and services; task_id reads or stops them.`,
-      inputSchema: coreRunShape(),
+      inputSchema: z.object(coreRunShape()),
       annotations: runAnnotations(config),
     }, async (input) => {
       const expanded = expandCoreRun(input as Record<string, unknown>);
@@ -426,7 +393,7 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
   } else {
     server.registerTool("run", {
       description: `${runDescription} Also starts tasks and services (mode), reads or stops them (task_id), and pages raw output (page).`,
-      inputSchema: runShape(),
+      inputSchema: z.object(runShape()),
       annotations: runAnnotations(config),
     }, runTool);
   }
@@ -446,7 +413,7 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
     description: "Read a kept result again WITHOUT re-running the command: filter, sort, limit, pick fields or aggregate the full rows" +
       (surface === "core" ? "; or explain a value (pointer), read the next page (cursor), or compare with another result (compare_with)." : ".") +
       " An expired or unknown id is an error and is never re-executed.",
-    inputSchema: queryInput,
+    inputSchema: z.object(queryInput),
     annotations: READ_ONLY,
   }, async (input: Record<string, unknown>) => {
     const { options, ...given } = input as Record<string, unknown> & { options?: Record<string, unknown> };
@@ -476,12 +443,12 @@ export function createServer(config: PrismConfig, registry: ParserRegistry, task
   server.registerTool("describe", {
     description: "Without arguments: allowed commands, parsers, guard, side effects, version. With cmd: that command's allowed subcommands, flags, parser formats, side effect and examples. " +
       "With command (or cmd+args): check whether it would pass the guard without running it.",
-    inputSchema: {
+    inputSchema: z.object({
       cmd:     z.string().optional().describe("Command name to describe, e.g. 'git'"),
       command: z.string().optional().describe("A full command line to check without running"),
       args:    z.array(z.string()).optional().describe("With cmd: arguments to check without running"),
       cwd:     z.string().default(process.cwd()).describe("Working directory for the check"),
-    },
+    }),
     annotations: READ_ONLY,
   }, async ({ cmd, command, args, cwd }) => {
     if (command !== undefined || args !== undefined) {
@@ -502,11 +469,11 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
   const { reply, replyEnvelope } = makeResponder(maxResponse);
   server.registerTool("task", {
     description: "Read or cancel a task or service started by run(mode='task' or 'service'). Pass wait_ms with status instead of polling.",
-    inputSchema: {
+    inputSchema: z.object({
       task_id: z.string().describe("task_id from run"),
       action:  z.enum(["status", "cancel"]).default("status").describe("'status' reads it, 'cancel' stops it"),
       wait_ms: z.number().int().min(0).default(0).describe(`status: wait up to this long (capped at ${MAX_TASK_WAIT_MS})`),
-    },
+    }),
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async ({ task_id, action, wait_ms }) => {
     const lookup = action === "cancel" ? engine.taskCancel(task_id) : await engine.taskWait(task_id, wait_ms);
@@ -516,13 +483,13 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
 
   server.registerTool("compare_results", {
     description: "Compare two kept results and show what changed. Never runs a command. Refuses incomparable results instead of guessing.",
-    inputSchema: {
+    inputSchema: z.object({
       base_id:       z.string().describe("Earlier result_id"),
       current_id:    z.string().describe("Later result_id"),
       keys:          z.array(z.string()).optional().describe("Row identity fields"),
       ignore_fields: z.array(z.string()).optional().describe("Fields to leave out"),
       strict:        z.boolean().default(false).describe("Refuse weak guarantees"),
-    },
+    }),
     annotations: READ_ONLY,
   }, async ({ base_id, current_id, keys, ignore_fields, strict }) => {
     const r = engine.compare(base_id, current_id, { ...(keys && { keys }), ...(ignore_fields && { ignore_fields }), strict });
@@ -531,11 +498,11 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
 
   server.registerTool("fetch_result", {
     description: "Next page of a budgeted result WITHOUT re-running. Use continuation.cursor from run.",
-    inputSchema: {
+    inputSchema: z.object({
       result_id: z.string().describe("Result id"),
       cursor:    z.string().describe("continuation.cursor"),
       budget:    BUDGET_SHAPE.optional().describe("Budget for this page"),
-    },
+    }),
     annotations: READ_ONLY,
   }, async ({ result_id, cursor, budget }) => {
     const r = engine.fetchResult(result_id, cursor, budget);
@@ -544,10 +511,10 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
 
   server.registerTool("explain_result", {
     description: "Show where a value in a kept result came from: the byte span in the masked output. Never re-executes.",
-    inputSchema: {
+    inputSchema: z.object({
       result_id: z.string().describe("Result id"),
       pointer:   z.string().default("").describe("JSON Pointer, e.g. '/processes/0/pid'"),
-    },
+    }),
     annotations: READ_ONLY,
   }, async ({ result_id, pointer }) => {
     const r = engine.explainResult(result_id, pointer);
@@ -556,7 +523,7 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
 
   server.registerTool("run_paged", {
     description: "Run a command and return raw stdout lines page by page. parsed is always null.",
-    inputSchema: {
+    inputSchema: z.object({
       command:     z.string().optional().describe("One command line"),
       cmd:         z.string().optional().describe("Command name"),
       args:        z.array(z.string()).default([]).describe("Arguments"),
@@ -564,7 +531,7 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
       page:        z.number().int().min(0).default(0).describe("Page index (0-based)"),
       page_size:   z.number().int().min(1).default(config.guard.default_page_size).describe("Lines per page"),
       includeDiff: z.boolean().default(false).describe("Include filesystem diff"),
-    },
+    }),
     annotations: runAnnotations(config),
   }, async ({ command, cmd, args, cwd, page, page_size, includeDiff }) => {
     return replyEnvelope(await engine.runPaged(cmd ?? "", { ...(command !== undefined && { command }), args, cwd, page, page_size, includeDiff }));
@@ -572,12 +539,12 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
 
   server.registerTool("dry_run", {
     description: "Check whether a command would pass the guard WITHOUT running it.",
-    inputSchema: {
+    inputSchema: z.object({
       command: z.string().optional().describe("One command line"),
       cmd:     z.string().optional().describe("Command name"),
       args:    z.array(z.string()).default([]).describe("Arguments"),
       cwd:     z.string().default(process.cwd()).describe("Working directory"),
-    },
+    }),
     annotations: READ_ONLY,
   }, async ({ command, cmd, args, cwd }) => {
     const r = engine.dryRun(cmd ?? "", args, cwd, command);

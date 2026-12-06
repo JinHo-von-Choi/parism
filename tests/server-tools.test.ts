@@ -8,8 +8,8 @@
 
 import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { realpathSync }                          from "node:fs";
-import { Client }                                    from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport }                         from "@modelcontextprotocol/sdk/inMemory.js";
+import { Client } from "@modelcontextprotocol/client";
+import { InMemoryTransport } from "@modelcontextprotocol/server";
 import { createServer }                              from "../src/server.js";
 import { DEFAULT_CONFIG }                            from "../src/config/loader.js";
 import { createRegistry }                            from "../src/parsers/index.js";

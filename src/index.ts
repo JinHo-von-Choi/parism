@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { createServer, loadTaskExtension } from "./server.js";
+import { serveStdio }        from "@modelcontextprotocol/server/stdio";
+import { createServer }      from "./server.js";
 import { loadConfigMultiLayer } from "./config/loader.js";
 import { createRegistry }       from "./parsers/index.js";
 import { createCli }            from "./cli.js";
@@ -26,10 +26,8 @@ async function startMcpServer(): Promise<void> {
     process.stderr.write(`[parism] output redaction enabled (${validatedCount} patterns: stdout, stderr, parsed results, kept results)\n`);
   }
 
-  const server    = createServer(config, registry, await loadTaskExtension(config));
-  const transport = new StdioServerTransport();
-
-  await server.connect(transport);
+  /** 연결마다 서버를 하나씩 만든다.연결을 여는 교환이 이 연결의 프로토콜 시대를 정한다. */
+  await serveStdio(() => createServer(config, registry));
 }
 
 async function startCli(): Promise<void> {

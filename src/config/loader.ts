@@ -97,11 +97,6 @@ export interface PrismTasksConfig {
   /** 태스크 하나의 최대 실행 시간(ms). 0은 무제한. */
   timeout_ms:      number;
   /**
-   * true면 MCP 프로토콜의 태스크 요청으로 쓰는 `run_task` 도구를 함께 노출한다.
-   * MCP SDK의 태스크 API가 experimental이라 기본값은 false다. 호스트 설정에서만 켤 수 있다.
-   */
-  mcp_extension?:  boolean;
-  /**
    * true면 run(mode: "service")의 persist 옵션을 받는다. persist로 띄운 서비스는 서버가 끝나도
    * lease_ms까지 남았다가 감시 프로세스가 종료한다. 호스트 설정에서만 켤 수 있다.
    */

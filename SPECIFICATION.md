@@ -73,7 +73,7 @@ parism은 두 번째와 세 번째 번역 사이에 개입한다. 셸 없이 명
                               └────────────┘
 ```
 
-MCP 서버: `src/server.ts` + `src/index.ts`가 `@modelcontextprotocol/sdk` 기반 stdio 서버를 제공한다. 에이전트가 `run` / `run_paged` 도구로 호출한다.
+MCP 서버: `src/server.ts` + `src/index.ts`가 `@modelcontextprotocol/server`(v2) 기반 stdio 서버를 제공한다. `serveStdio`가 연결마다 시대를 정하고 2025-era와 2026-07-28을 모두 받는다. 에이전트가 `run` / `run_paged` 도구로 호출한다.
 
 라이브러리 모드 (v1.0.0부터 안정 API): `src/facade/engine.ts`의 `ParismEngine`을 직접 import하여 in-process 사용한다. `import { createEngine } from "@nerdvana/parism/engine"`. `ResponseEnvelope` 계약과 `ParismEngine` API는 Semantic Versioning을 따른다.
 
