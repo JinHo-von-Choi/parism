@@ -12,7 +12,7 @@ jobs:
 
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [22, 24]
 
     steps:
       - uses: actions/checkout@v7
@@ -52,6 +52,39 @@ jobs:
 
       - name: Lint
         run: npm run lint
+
+  # 배포본의 최저 지원 버전(Node 20)에서 후보 tarball을 빈 프로젝트에 설치해 검증한다.
+  # 저장소의 lock은 배포물에 실리지 않으므로 소비자 트리 감사는 여기서 한다.
+  consumer:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack candidate tarball
+        run: |
+          mkdir -p artifact
+          npm pack --pack-destination artifact
+
+      - name: Use Node.js 20 (consumer floor)
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Verify consumer install
+        run: node scripts/verify-consumer.mjs artifact/*.tgz
 
   # 의존성 보안 게이트.
   #

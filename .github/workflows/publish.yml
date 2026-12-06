@@ -6,12 +6,16 @@ on:
       - "v*"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
+  # 개발 도구 매트릭스. vitest 5는 Node 20을 지원하지 않으므로 22와 24에서 돌린다.
   test:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        node-version: [20, 22]
+        node-version: [22, 24]
     steps:
       - uses: actions/checkout@v7
 
@@ -25,25 +29,102 @@ jobs:
       - run: npm run build
       - run: npm test
 
+  # 후보 tarball을 **한 번** 만들고, 그 파일로 감사와 스모크를 한다.
+  # 게시 잡은 같은 SHA에서 다시 만든 tarball의 해시가 후보와 같은지 확인한 뒤에만 게시한다.
+  candidate:
+    name: 후보 tarball
+    runs-on: ubuntu-latest
+    outputs:
+      sha:       ${{ steps.meta.outputs.sha }}
+      integrity: ${{ steps.meta.outputs.integrity }}
+      tarball:   ${{ steps.meta.outputs.tarball }}
+      npm:       ${{ steps.meta.outputs.npm }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
       # Rust 엔진을 **실제로 켠 상태**로 바이트 동일성을 확인한다.
       # 엔진이 없으면 비교할 것이 없어서 통과한다 — 배포를 막아야 하는 게 그 경우다.
       - name: Install Rust toolchain
-        if: matrix.node-version == 22
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build native regex engine
-        if: matrix.node-version == 22
         run: cargo build --release --manifest-path crates/parism-regex/Cargo.toml
 
       - name: Byte identity gate (Rust engine required)
-        if: matrix.node-version == 22
         env:
           PARISM_REGEX_BIN: ${{ github.workspace }}/crates/parism-regex/target/release/parism-regex
           PARISM_REQUIRE_NATIVE: "1"
         run: npx vitest run tests/fixtures/regex-byte-identity.test.ts
 
+      # 저장소 트리 감사. 실패 조건은 임계값이다.
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Audit development dependencies
+        run: npm audit --audit-level=critical
+
+      - name: Pack candidate tarball
+        id: pack
+        run: |
+          mkdir -p artifact
+          npm pack --pack-destination artifact
+          TARBALL="$(ls artifact/*.tgz)"
+          echo "tarball=$TARBALL" >> "$GITHUB_OUTPUT"
+
+      - name: Record candidate metadata
+        id: meta
+        run: |
+          TARBALL="${{ steps.pack.outputs.tarball }}"
+          INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$TARBALL" | openssl base64 -A)"
+          {
+            echo "sha=$(git rev-parse HEAD)"
+            echo "integrity=$INTEGRITY"
+            echo "tarball=$(basename "$TARBALL")"
+            echo "npm=$(npm --version)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Upload candidate
+        uses: actions/upload-artifact@v7
+        with:
+          name: candidate
+          path: artifact/
+          if-no-files-found: error
+
+  # 후보 tarball을 빈 소비자 프로젝트에 설치해 감사 0건과 진입점을 확인한다.
+  consumer:
+    name: 소비자 설치 검증 (Node 20)
+    needs: candidate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 20
+        uses: actions/setup-node@v7
+        with:
+          node-version: 20
+
+      - name: Download candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: candidate
+          path: artifact
+
+      - name: Verify consumer install
+        run: node scripts/verify-consumer.mjs "artifact/${{ needs.candidate.outputs.tarball }}"
+
   publish:
-    needs: test
+    needs: [candidate, consumer]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -52,16 +133,43 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 22
+      - name: Use Node.js 24
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           registry-url: "https://registry.npmjs.org"
-          cache: npm
+          package-manager-cache: false
 
-      - run: npm install -g npm@latest
       - run: npm ci
       - run: npm run build
+
+      - name: Download candidate
+        uses: actions/download-artifact@v8
+        with:
+          name: candidate
+          path: artifact
+
+      # 후보와 같은 SHA·같은 npm에서 다시 만든 tarball이 후보와 바이트 단위로 같은지 확인한다.
+      # 다르면 게시하지 않는다 — 감사한 파일과 게시하는 파일이 같아야 한다.
+      - name: Verify candidate matches this build
+        run: |
+          set -euo pipefail
+          CANDIDATE_SHA="${{ needs.candidate.outputs.sha }}"
+          HEAD_SHA="$(git rev-parse HEAD)"
+          [ "$CANDIDATE_SHA" = "$HEAD_SHA" ] || { echo "::error::candidate sha $CANDIDATE_SHA != HEAD $HEAD_SHA"; exit 1; }
+
+          NPM_NOW="$(npm --version)"
+          [ "$NPM_NOW" = "${{ needs.candidate.outputs.npm }}" ] || { echo "::error::npm $NPM_NOW != candidate npm ${{ needs.candidate.outputs.npm }}"; exit 1; }
+
+          mkdir -p verify
+          npm pack --pack-destination verify >/dev/null
+          FRESH="verify/$(basename "${{ needs.candidate.outputs.tarball }}")"
+          FRESH_INTEGRITY="sha512-$(openssl dgst -sha512 -binary "$FRESH" | openssl base64 -A)"
+          [ "$FRESH_INTEGRITY" = "${{ needs.candidate.outputs.integrity }}" ] || {
+            echo "::error::rebuilt tarball integrity $FRESH_INTEGRITY != candidate ${{ needs.candidate.outputs.integrity }}"
+            exit 1
+          }
+          echo "candidate integrity 확인: $FRESH_INTEGRITY"
 
       # 릴리즈 게이트 — 세 곳에 버전이 적힌다.
       #
@@ -70,7 +178,6 @@ jobs:
       #   3. dist/version.js (PACKAGE_VERSION = "2.1.1")  ← 실제로 배포되는 값
       #
       # 셋 중 하나만 올리면 조용히 어긋난다. 특히 3번이 어긋나면 배포본이 옛말을 한다.
-      # 어긋남이 조용할수록 되돌리기 어렵기 때문에 배포 전에 막는다.
       - name: Verify version consistency
         run: |
           TAG_VERSION="${GITHUB_REF_NAME#v}"
@@ -91,23 +198,30 @@ jobs:
       - name: Publish with provenance
         run: npm publish --provenance --access public
 
+      # 게시된 것이 후보와 같은 파일인지 확인한다. integrity가 다르면 감사한 파일과 다른 파일이 게시된 것이다.
+      - name: Verify published integrity and provenance
+        run: |
+          set -uo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          PKG="@nerdvana/parism"
+          for attempt in $(seq 1 40); do
+            DIST="$(npm view --prefer-online "$PKG@$VERSION" dist --json 2>/dev/null || true)"
+            INTEGRITY="$(printf '%s' "$DIST" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).integrity ?? '')}catch{console.log('')}})")"
+            PROVENANCE="$(printf '%s' "$DIST" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).attestations?.provenance?.predicateType ?? '')}catch{console.log('')}})")"
+            if [ "$INTEGRITY" = "${{ needs.candidate.outputs.integrity }}" ] && [ -n "$PROVENANCE" ]; then
+              echo "published integrity와 provenance 확인 (attempt ${attempt})"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::게시된 버전의 integrity가 후보와 다르거나 provenance가 없다. integrity=$INTEGRITY provenance=$PROVENANCE"
+          exit 1
+
       # 레지스트리 전파 대기 — 워크플로우가 성공해도 곧바로 설치되지는 않는다.
       #
-      # npm publish 는 **접수만 하고 돌아온다.** npm 자신의 출력이 그 신호를 말한다:
-      #   "Your package is being processed and may take a few minutes to become available."
-      # 실측에서 공개 레지스트리를 읽는 경로가 성공한 publish 를 **10~25분** 뒤에 Visible 한
-      # 사례가 있다. 즉 **초록 워크플로우가 곧바로 설치 가능을 뜻하지 않는다.**
-      #
-      # 전파는 **두 단계**다 — 메타데이터가 먼저 도착하고 tarball 블롭이 나중에 따라온다.
-      # 실제로 2.1.1 은 메타데이터(dist-tags.latest=2.1.1)가 보이지만 tarball 이 404 라
-      # `npm install @nerdvana/parism@2.1.1` 이 실패하는 중간 상태를 거쳤다.
-      # **메타데이터만 확인하면 그 중간 상태를 통과시켜 버린다.** 그래서 블롭까지 본다.
-      #
-      # 이 단계는 그 지연을 **기다린 뒤 확인**하는 것이다.
-      #  - `--prefer-online` — 로컬에 캐시된 "not found" 가 이미 도착한 버전을 가리지 못하게 한다.
-      #  - 버전(불변)·dist-tag(latest)·tarball(blob) 셋을 모두 확인한다.
-      #  - 실패해도 **다시 배포하지 않는다.** 같은 이름·버전은 다시 쓸 수 없다.
-      #    publish 는 이미 성공했다. 재게시는 문제가 아니라 또 다른 문제다.
+      # npm publish 는 **접수만 하고 돌아온다.** 전파는 두 단계다 — 메타데이터가 먼저 도착하고
+      # tarball 블롭이 나중에 따라온다. 메타데이터만 확인하면 그 중간 상태를 통과시켜 버린다.
+      # 그래서 블롭까지 본다. 실패해도 **다시 배포하지 않는다.**
       - name: Wait for registry propagation
         run: |
           set -uo pipefail
