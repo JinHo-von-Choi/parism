@@ -23,7 +23,7 @@ import { DEFAULT_OUTPUT, DEFAULT_RECEIPTS }                         from "../con
 import type { OutputFormat, ParserRegistry }                        from "../parsers/registry.js";
 import type { FailureInfo, ParseErrorField, ResponseEnvelope }      from "../types/envelope.js";
 import { execute, truncateUtf8Lines, type ExecControl }             from "../engine/executor.js";
-import { ReceiptStore, newReceiptId, sha256, signReceipt, summarize, workspaceState, type Receipt } from "../engine/receipts.js";
+import { ReceiptStore, newReceiptId, sha256, signReceipt, summarize, workspaceState, type Receipt, type WorkspaceState } from "../engine/receipts.js";
 import { devloopRowsKey, machineFormatArgs, relativizeReport, type MachineArgs } from "../parsers/devloop/index.js";
 import { deriveOrigin, externalFields, fixedFields, fixedViolations, originTableFor, tableForResult, type OriginTable } from "../parsers/origin.js";
 import { checkGuard, GuardError }                                   from "../engine/guard.js";
@@ -105,6 +105,8 @@ interface RunState {
   patterns:      string[];
   fallbacks:     RegexFallback[];
   startedAt:     number;
+  /** 실행 직전의 작업 공간 상태. 영수증을 남길 때만 채운다. */
+  workspaceBefore?: WorkspaceState;
   /** 아래는 stageGuardAndExec가 채운다 */
   executed?:     ResponseEnvelope;
   envelope?:     ResponseEnvelope;
@@ -391,6 +393,13 @@ async function stageGuardAndExec(deps: RunDeps, state: RunState, control: RunCon
   const reportArgs = reportFile && state.machine?.reportFlag ? state.machine.reportFlag(reportFile) : [];
 
   state.timer?.markStart("exec");
+  /** 영수증을 남기는 실행은 시작 상태를 기록한다. 실행 도중 상태가 바뀌면 그 영수증은 통과 근거가 되지 못한다. */
+  if (deps.receipts) {
+    const limits = config.receipts ?? DEFAULT_RECEIPTS;
+    state.workspaceBefore = await workspaceState(cwd, {
+      untrackedMaxFiles: limits.untracked_max_files, untrackedMaxBytes: limits.untracked_max_bytes,
+    });
+  }
   const launch = (): Promise<ResponseEnvelope> => execute(
     cmd, [...buildExecArgs(cmd, args, config.guard), ...reportArgs], cwd,
     config.guard.secrets?.env_patterns ?? [],
@@ -882,6 +891,7 @@ async function stageReceiptAndBudget(deps: RunDeps, state: RunState, outcome: Pa
       outputText:    state.reportText ?? executed.stdout.raw,
       truncated:     executed.truncated === true,
       failureReason: executed.failure && executed.failure.reason !== "non_zero_exit" ? executed.failure.reason : undefined,
+      ...(state.workspaceBefore && { workspaceBefore: state.workspaceBefore }),
     });
     if (state.wantReview && receipt) enriched = { ...enriched, receipt };
   }
@@ -960,6 +970,7 @@ function recordStats(deps: RunDeps, state: RunState, outcome: ParsedOutcome, enr
 async function issueReceipt(deps: RunDeps, input: {
   cmd: string; args: string[]; requestedArgs: string[]; cwd: string; startedAt: number; parsed: unknown;
   exitCode: number; durationMs: number; outputText: string; truncated: boolean; failureReason: string | undefined;
+  workspaceBefore?: WorkspaceState;
 }): Promise<Receipt | undefined> {
   try {
     const limits    = deps.config.receipts ?? DEFAULT_RECEIPTS;
@@ -981,6 +992,7 @@ async function issueReceipt(deps: RunDeps, input: {
       output_sha256: sha256(input.outputText),
       ...(input.truncated && { truncated: true as const }),
       ...(input.failureReason && { failure_reason: input.failureReason }),
+      ...(input.workspaceBefore && { workspace_before: input.workspaceBefore }),
       ...(workspace && { workspace }),
     };
     return deps.receipts!.append(body, deps.receiptKey ? (r => signReceipt(r, deps.receiptKey!)) : undefined);

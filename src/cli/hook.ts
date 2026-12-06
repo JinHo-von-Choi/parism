@@ -28,7 +28,7 @@ import { lexCommand, quoteArg, splitSequence, substituteStatus } from "../engine
 import { resolveCommand }                         from "../facade/run-pipeline.js";
 import { sideEffectOf }                           from "../engine/side-effects.js";
 import { parismHome }                             from "./paths.js";
-import { storeFor }                               from "./receipts.js";
+import { signingKeyFor, storeFor }                from "./receipts.js";
 
 /** 훅 전용 설정 파일 */
 export function hookConfigFile(): string {
@@ -163,12 +163,22 @@ async function workspaceFor(config: PrismConfig, cwd: string) {
   return workspaceState(cwd, { untrackedMaxFiles: receipts.untracked_max_files, untrackedMaxBytes: receipts.untracked_max_bytes });
 }
 
+/** 세션 기준선 파일을 읽는다. 없으면 undefined. */
+function readBaseline(file: string): SessionBaseline | undefined {
+  try {
+    return JSON.parse(readFileSync(file, "utf8")) as SessionBaseline;
+  } catch {
+    return undefined;
+  }
+}
+
 /** 세션 시작 시점의 작업 공간 상태를 남긴다. 이미 있으면(resume, compact) 처음 값을 유지한다. */
 export async function recordSessionStart(input: Record<string, unknown>, config: PrismConfig): Promise<SessionBaseline | undefined> {
   const sessionId = typeof input.session_id === "string" ? input.session_id : undefined;
   if (!sessionId) return undefined;
   const file = sessionFile(sessionId);
-  if (existsSync(file)) return JSON.parse(readFileSync(file, "utf8")) as SessionBaseline;
+  const existing = readBaseline(file);
+  if (existing) return existing;
   const cwd   = typeof input.cwd === "string" ? input.cwd : process.cwd();
   const state = await workspaceFor(config, cwd);
   const baseline: SessionBaseline = {
@@ -176,8 +186,12 @@ export async function recordSessionStart(input: Record<string, unknown>, config:
     ...(state && { root: state.root, git_head: state.git_head, state_digest: state.state_digest }),
   };
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  writeFileSync(file, JSON.stringify(baseline), { mode: 0o600 });
-  return baseline;
+  /** 임시 파일에 쓴 뒤 rename으로 게시한다. 읽는 쪽은 완성된 값만 본다. */
+  const tmp = `${file}.tmp-${process.pid}`;
+  writeFileSync(tmp, JSON.stringify(baseline), { mode: 0o600 });
+  renameSync(tmp, file);
+  /** 동시에 다른 프로세스가 먼저 썼으면 그 값을 쓴다. */
+  return readBaseline(file) ?? baseline;
 }
 
 // ── Stop ──────────────────────────────────────────────────────────────────
@@ -228,20 +242,33 @@ export async function decideStop(input: Record<string, unknown>, config: PrismCo
   if (!current) return { block: false, reason: "not a git repository; nothing to compare" };
 
   const baselineFile = sessionId ? sessionFile(sessionId) : undefined;
-  const baseline     = baselineFile && existsSync(baselineFile) ? JSON.parse(readFileSync(baselineFile, "utf8")) as SessionBaseline : undefined;
+  const baseline     = baselineFile ? readBaseline(baselineFile) : undefined;
   if (baseline?.state_digest !== undefined) {
     if (baseline.state_digest === current.state_digest && baseline.git_head === current.git_head) {
       return { block: false, reason: "the workspace is the same as at session start" };
     }
   }
 
-  const receipts = storeFor(config).list().filter(r => r.workspace?.root === current.root);
+  const store   = storeFor(config);
+  const signing = signingKeyFor(config);
+  const snap    = store.snapshot(signing.key);
+  if (!snap.chain.ok) {
+    const first = snap.chain.problems[0];
+    return {
+      block: true,
+      reason: `The receipt file failed the chain or signature check (line ${first?.line ?? "?"}: ${first?.detail ?? "unknown"}). `
+        + `Receipts cannot be trusted as evidence of a passing run. ${RECEIPT_HOW}`,
+    };
+  }
+  const receipts = snap.receipts.filter(r => r.workspace?.root === current.root);
   const commands = config.verify?.commands ?? [];
   if (commands.length > 0) {
     const limits = config.receipts ?? DEFAULT_RECEIPTS;
     const report = await checkReceipts({
       receipts, commands, cwd,
       limits: { untrackedMaxFiles: limits.untracked_max_files, untrackedMaxBytes: limits.untracked_max_bytes },
+      ...(signing.key && { key: signing.key }),
+      chain: snap.chain,
     });
     if (report.ok) return { block: false, reason: "every verify command passed in the current workspace state" };
     const missing = report.items.filter(i => i.verdict !== "ok").map(i => `${i.command.join(" ")}: ${i.verdict} (${i.detail})`);

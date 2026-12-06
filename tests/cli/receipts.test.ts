@@ -118,7 +118,7 @@ describe("Actions 출력 이스케이프", () => {
       tests: { passed: 0, failed: 1, skipped: 0 }, diagnostics: { errors: 0, warnings: 0 },
       failed_runs: [{ command, at: new Date().toISOString(), detail: "exit code 1", id: "rcp_1" }],
       failed_runs_total: 1, fresh: false,
-      chain: { ok: true, entries: 1, signed: false, problems: [] },
+      chain: { ok: true, entries: 1, signed: false, anchored: false, problems: [] },
       guard_blocks: 0, blocked_commands: [], saved_tokens: 0,
     };
     const escaped = command.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");

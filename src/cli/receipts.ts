@@ -8,7 +8,7 @@
 
 import path from "node:path";
 import { loadConfig, loadConfigMultiLayer, DEFAULT_RECEIPTS, type PrismConfig } from "../config/loader.js";
-import { ReceiptStore, checkReceipts, loadSigningKey, verifyChain, type ChainReport, type CheckReport, type Receipt } from "../engine/receipts.js";
+import { ReceiptStore, checkReceipts, loadSigningKey, type ChainReport, type CheckReport, type Receipt } from "../engine/receipts.js";
 import { parismHome } from "./paths.js";
 
 export interface ReceiptsCheckOptions {
@@ -75,15 +75,16 @@ export async function receiptsCheck(options: ReceiptsCheckOptions = {}): Promise
     return { ok: false, error: signing.warning ?? "the signing key could not be loaded" };
   }
   const store  = storeFor(config);
+  const snap   = store.snapshot(signing.key);
   const report = await checkReceipts({
-    receipts: store.list(),
+    receipts: snap.receipts,
     commands,
     cwd:      options.cwd ?? process.cwd(),
     limits:   { untrackedMaxFiles: receipts.untracked_max_files, untrackedMaxBytes: receipts.untracked_max_bytes },
     ...(signing.key && { key: signing.key }),
+    chain:    snap.chain,
   });
-  const chain = verifyChain(store.rawLines());
-  return { ...report, ok: report.ok && chain.ok, chain };
+  return report;
 }
 
 /** 영수증 파일 전체의 체인과 서명을 검사한다. 명령을 실행하지 않는다. */
@@ -91,7 +92,7 @@ export async function receiptsVerify(options: { config?: string } = {}): Promise
   const config  = await configFor(options.config);
   const signing = signingKeyFor(config);
   const store   = storeFor(config);
-  return { ...verifyChain(store.rawLines(), signing.key), file: store.file, ...(signing.file && { key_file: signing.file }) };
+  return { ...store.snapshot(signing.key).chain, file: store.file, ...(signing.file && { key_file: signing.file }) };
 }
 
 /** 최근 영수증을 새것부터 돌려준다. */
@@ -145,8 +146,9 @@ export async function receiptsExport(options: { cwd?: string; config?: string; s
   const since    = parseSince(options.since);
   const current  = await stateOf(cwd, { untrackedMaxFiles: limits.untracked_max_files, untrackedMaxBytes: limits.untracked_max_bytes });
   const store    = storeFor(config);
-  const all      = store.list().filter(r => (current ? r.workspace?.root === current.root : r.cwd === cwd) && (since === undefined || Date.parse(r.started_at) >= since));
   const signing  = signingKeyFor(config);
+  const snap     = store.snapshot(signing.key);
+  const all      = snap.receipts.filter(r => (current ? r.workspace?.root === current.root : r.cwd === cwd) && (since === undefined || Date.parse(r.started_at) >= since));
   const byCommand = new Map<string, Receipt[]>();
   for (const r of all) {
     const key = [r.cmd, ...(r.args_requested ?? r.args)].join(" ");
@@ -178,7 +180,7 @@ export async function receiptsExport(options: { cwd?: string; config?: string; s
     receipts: all.length, commands, tests, diagnostics, failed_runs: failed, failed_runs_total: all.filter(isFailure).length,
     ...(current && { workspace: { git_head: current.git_head, state_digest: current.state_digest } }),
     fresh: current !== undefined && latest?.workspace?.state_digest === current.state_digest,
-    chain: verifyChain(store.rawLines(), signing.key),
+    chain: snap.chain,
     guard_blocks: stats.guard_blocks.total + stats.hook.blocked, blocked_commands: stats.top_blocked, saved_tokens: stats.saved_tokens,
   };
 }

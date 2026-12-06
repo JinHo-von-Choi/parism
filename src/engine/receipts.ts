@@ -17,7 +17,7 @@
 
 import { spawn }                                        from "node:child_process";
 import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { appendFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, createReadStream, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path                                             from "node:path";
 import { buildExecArgs }                                from "./policy.js";
 import { realPathOf }                                   from "../utils/fs-path.js";
@@ -58,6 +58,9 @@ export interface Receipt {
   truncated?:      true;
   /** 실행 실패 사유(timeout, cancelled, spawn_failed 등). 정상 종료와 0이 아닌 종료 코드에는 없다. */
   failure_reason?: string;
+  /** 실행이 시작될 때의 작업 공간 상태. 실행 도중 상태가 바뀌었는지 판정하는 데 쓴다. */
+  workspace_before?: WorkspaceState;
+  /** 실행이 끝난 시점의 작업 공간 상태 */
   workspace?:      WorkspaceState;
   /** 바로 앞 영수증 줄의 SHA-256. 파일의 첫 영수증은 "genesis"다. */
   prev?:           string;
@@ -350,22 +353,37 @@ function insideAllowed(file: string, allowedPaths: readonly string[]): boolean {
 /**
  * key_file을 정하지 않았을 때 쓰는 서명 키. 없으면 32바이트 난수로 만들고(권한 0600) 그 뒤로는 같은 키를 쓴다.
  * 키 파일이 가드가 읽기를 허용한 경로 안에 놓이면 쓰지 않는다.
+ *
+ * 만들 때는 임시 파일에 쓴 뒤 rename으로 게시한다. 읽는 쪽은 완성된 값만 본다.
+ * 두 프로세스가 동시에 만들어도 마지막에 게시된 값을 다시 읽어 같은 키를 쓴다.
  */
 function loadAutoKey(file: string, allowedPaths: readonly string[]): { key?: Buffer; warning?: string; file?: string; created?: boolean } {
   if (insideAllowed(file, allowedPaths)) {
     return { warning: `the receipt signing key ${file} would be inside guard.allowed_paths, so commands could read it; receipts are not signed. Set receipts.key_file outside allowed_paths` };
   }
   try {
-    if (existsSync(file)) {
-      const key = readFileSync(file);
-      return key.length >= 16 ? { key, file } : { warning: `${file} is shorter than 16 bytes; receipts are not signed` };
+    const key = readFileSync(file);
+    return key.length >= 16 ? { key, file } : { warning: `${file} is shorter than 16 bytes; receipts are not signed` };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { warning: `the receipt signing key ${file} cannot be used (${(err as Error).message}); receipts are not signed` };
     }
+  }
+  try {
     mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const key = randomBytes(32);
-    writeFileSync(file, key, { mode: 0o600, flag: "wx" });
-    return { key, file, created: true };
+    const tmp = `${file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+    try {
+      writeFileSync(tmp, key, { mode: 0o600, flag: "wx" });
+      renameSync(tmp, file);
+    } finally {
+      try { unlinkSync(tmp); } catch { /** 이미 옮겨졌다. */ }
+    }
+    /** 다른 프로세스가 먼저 게시했을 수 있다. 게시된 값을 다시 읽어 그 키를 쓴다. */
+    const published = readFileSync(file);
+    if (published.length < 16) return { warning: `${file} is shorter than 16 bytes; receipts are not signed` };
+    return { key: published, file, ...(published.equals(key) && { created: true }) };
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "EEXIST") return loadAutoKey(file, allowedPaths);
     return { warning: `the receipt signing key ${file} cannot be used (${(err as Error).message}); receipts are not signed` };
   }
 }
@@ -380,32 +398,74 @@ export interface ReceiptRetention {
 /** 체인의 첫 영수증이 prev에 싣는 값 */
 export const CHAIN_GENESIS = "genesis";
 
+/**
+ * 영수증 파일 밖에 두는 신뢰 위치. 파일만으로는 끝부분 삭제를 알 수 없어서 따로 남긴다.
+ * head_prev는 지금 파일의 첫 줄이 싣는 prev, tail_sha256은 마지막 줄의 해시다.
+ */
+export interface ChainAnchor {
+  version:     1;
+  entries:     number;
+  head_prev:   string;
+  tail_sha256: string;
+  tail_id:     string;
+}
+
+/** 한 번에 읽은 영수증 파일 상태. 판정과 체인 검사가 같은 줄을 본다. */
+export interface ReceiptSnapshot {
+  lines:    string[];
+  receipts: Receipt[];
+  chain:    ChainReport;
+  anchor?:  ChainAnchor;
+}
+
+/** 이 시간이 넘게 남은 잠금은 낡은 것으로 보고 가져온다. */
+const LOCK_STALE_MS = 5_000;
+/** 잠금을 기다리는 최대 시간. */
+const LOCK_WAIT_MS = 2_000;
+
+/** 동기 대기. 잠금을 기다리는 동안만 쓴다. */
+const SLEEP_SLOT = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+function sleepSync(ms: number): void {
+  Atomics.wait(SLEEP_SLOT, 0, 0, ms);
+}
+
 /** 줄 단위 JSON 파일에 영수증을 남긴다. 결과 본문은 남기지 않는다. */
 export class ReceiptStore {
   readonly file: string;
+  private readonly lockFile:   string;
+  private readonly anchorFile: string;
 
   constructor(dir: string, private readonly retention: ReceiptRetention) {
-    this.file = path.join(dir, "receipts.jsonl");
+    this.file       = path.join(dir, "receipts.jsonl");
+    this.lockFile   = `${this.file}.lock`;
+    this.anchorFile = `${this.file}.anchor.json`;
   }
 
   /**
    * 영수증을 남긴다. 바로 앞 줄의 해시를 prev에 넣은 뒤 서명 함수가 있으면 서명한다.
+   * 읽기·쓰기·보관 정리를 잠금 안에서 한 번에 하고, 파일은 임시 파일에 쓴 뒤 rename으로 교체한다.
    * 실제로 남긴 영수증(prev와 sig 포함)을 돌려준다.
    */
   append(receipt: Receipt, sign?: (r: Receipt) => Receipt): Receipt {
     mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    const last    = this.rawLines().at(-1);
-    const chained: Receipt = { ...receipt, prev: last === undefined ? CHAIN_GENESIS : sha256(last) };
-    const final   = sign ? sign(chained) : chained;
-    appendFileSync(this.file, JSON.stringify(final) + "\n", { mode: 0o600 });
-    this.prune();
-    return final;
+    return this.withLock(() => {
+      const lines   = this.rawLines();
+      const last    = lines.at(-1);
+      const chained: Receipt = { ...receipt, prev: last === undefined ? CHAIN_GENESIS : sha256(last) };
+      const final   = sign ? sign(chained) : chained;
+      this.writeLines(this.pruneLines([...lines, JSON.stringify(final)]));
+      return final;
+    });
   }
 
   /** 파일의 줄을 그대로 읽는다. 빈 줄은 뺀다. */
   rawLines(): string[] {
-    if (!existsSync(this.file)) return [];
-    return readFileSync(this.file, "utf8").split("\n").filter(line => line.trim() !== "");
+    try {
+      return readFileSync(this.file, "utf8").split("\n").filter(line => line.trim() !== "");
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
   }
 
   /** 기록된 영수증을 오래된 순서로 읽는다. 읽을 수 없는 줄은 건너뛴다. */
@@ -418,18 +478,101 @@ export class ReceiptStore {
     return out;
   }
 
-  /**
-   * 보관 기간이 지났거나 개수를 넘은 영수증을 오래된 것부터 지운다.
-   * 줄은 다시 직렬화하지 않고 원래 글자 그대로 남긴다. 남은 첫 줄의 prev는 지운 줄을 가리키므로
-   * 체인 검사는 첫 줄의 prev를 검사하지 않는다.
-   */
-  private prune(): void {
+  /** 파일을 한 번 읽어 판정에 쓸 영수증과 체인 검사 결과를 함께 돌려준다. */
+  snapshot(key?: Buffer): ReceiptSnapshot {
     const lines  = this.rawLines();
-    const cutoff = Date.now() - this.retention.maxAgeDays * 86_400_000;
-    const fresh  = lines.filter(line => !(Date.parse(parseReceiptLine(line)?.started_at ?? "") < cutoff));
-    const kept   = fresh.slice(Math.max(0, fresh.length - this.retention.maxEntries));
-    if (kept.length === lines.length) return;
-    writeFileSync(this.file, kept.join("\n") + (kept.length > 0 ? "\n" : ""), { mode: 0o600 });
+    const anchor = this.readAnchor();
+    const receipts: Receipt[] = [];
+    for (const line of lines) {
+      const value = parseReceiptLine(line);
+      if (value) receipts.push(value);
+    }
+    return { lines, receipts, chain: verifyChain(lines, key, anchor), ...(anchor && { anchor }) };
+  }
+
+  /**
+   * 보관 기간이 지났거나 개수를 넘은 영수증을 지운다.
+   * 파일 앞부분에서 연속으로만 지운다 — 중간 줄을 지우면 뒤 줄의 prev가 깨진다.
+   * 실행이 역순으로 끝나면 앞 줄이 더 최신일 수 있는데, 그 경우에도 앞부분만 지우므로 체인은 유지된다.
+   */
+  private pruneLines(lines: readonly string[]): string[] {
+    const cutoff  = Date.now() - this.retention.maxAgeDays * 86_400_000;
+    let   ageDrop = 0;
+    while (ageDrop < lines.length) {
+      const started = parseReceiptLine(lines[ageDrop]!)?.started_at;
+      if (started === undefined || !(Date.parse(started) < cutoff)) break;
+      ageDrop++;
+    }
+    const countDrop = Math.max(0, lines.length - this.retention.maxEntries);
+    return lines.slice(Math.min(lines.length, Math.max(ageDrop, countDrop)));
+  }
+
+  /** 줄을 임시 파일에 쓴 뒤 rename으로 교체하고, 신뢰 위치를 갱신한다. */
+  private writeLines(lines: readonly string[]): void {
+    const body = lines.length > 0 ? `${lines.join("\n")}\n` : "";
+    const tmp  = `${this.file}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+    writeFileSync(tmp, body, { mode: 0o600 });
+    try {
+      renameSync(tmp, this.file);
+    } finally {
+      try { unlinkSync(tmp); } catch { /** 이미 옮겨졌다. */ }
+    }
+    this.writeAnchor(lines);
+  }
+
+  private writeAnchor(lines: readonly string[]): void {
+    const first = lines.length > 0 ? parseReceiptLine(lines[0]!) : undefined;
+    const last  = lines.at(-1);
+    const anchor: ChainAnchor = {
+      version:     1,
+      entries:     lines.length,
+      head_prev:   first?.prev ?? CHAIN_GENESIS,
+      tail_sha256: last === undefined ? "" : sha256(last),
+      tail_id:     (last !== undefined ? parseReceiptLine(last)?.id : undefined) ?? "",
+    };
+    const tmp = `${this.anchorFile}.tmp-${process.pid}-${randomBytes(4).toString("hex")}`;
+    writeFileSync(tmp, JSON.stringify(anchor), { mode: 0o600 });
+    try {
+      renameSync(tmp, this.anchorFile);
+    } finally {
+      try { unlinkSync(tmp); } catch { /** 이미 옮겨졌다. */ }
+    }
+  }
+
+  private readAnchor(): ChainAnchor | undefined {
+    try {
+      const value = JSON.parse(readFileSync(this.anchorFile, "utf8")) as ChainAnchor;
+      const ok = value.version === 1 && typeof value.entries === "number" && typeof value.head_prev === "string"
+        && typeof value.tail_sha256 === "string" && typeof value.tail_id === "string";
+      return ok ? value : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** 읽기·수정·쓰기를 직렬화한다. 잠금이 낡으면 가져온다. */
+  private withLock<T>(fn: () => T): T {
+    const deadline = Date.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try {
+        closeSync(openSync(this.lockFile, "wx", 0o600));
+        break;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+        try {
+          if (Date.now() - statSync(this.lockFile).mtimeMs > LOCK_STALE_MS) { unlinkSync(this.lockFile); continue; }
+        } catch {
+          continue;
+        }
+        if (Date.now() >= deadline) throw new Error(`the receipt store ${this.file} is locked by another process`, { cause: err });
+        sleepSync(5);
+      }
+    }
+    try {
+      return fn();
+    } finally {
+      try { unlinkSync(this.lockFile); } catch { /** 이미 없다. */ }
+    }
   }
 }
 
@@ -455,16 +598,19 @@ export interface ChainReport {
   ok:       boolean;
   entries:  number;
   signed:   boolean;
+  /** 신뢰 위치(앵커)와 대조했는지 */
+  anchored: boolean;
   problems: ChainProblem[];
 }
 
 /**
  * 영수증 파일의 체인과 서명을 검사한다.
  * 줄을 고치면 그 줄의 서명과 다음 줄의 prev가 맞지 않는다. 중간 줄을 지우면 다음 줄의 prev가 맞지 않는다.
- * 첫 줄의 prev는 검사하지 않는다(보관 한도로 앞 줄이 지워졌을 수 있다).
+ * 첫 줄의 prev는 파일만으로는 검사할 수 없다(보관 한도로 앞 줄이 지워졌을 수 있다).
+ * 앵커를 주면 첫 줄의 prev, 마지막 줄의 해시, 줄 수를 대조해 앞뒤 삭제와 외부 추가를 잡는다.
  * 키를 주면 서명 없는 영수증과 서명이 틀린 영수증도 문제로 센다.
  */
-export function verifyChain(lines: readonly string[], key?: Buffer): ChainReport {
+export function verifyChain(lines: readonly string[], key?: Buffer, anchor?: ChainAnchor): ChainReport {
   const problems: ChainProblem[] = [];
   lines.forEach((line, index) => {
     const receipt = parseReceiptLine(line);
@@ -483,7 +629,26 @@ export function verifyChain(lines: readonly string[], key?: Buffer): ChainReport
       else if (!signatureValid(receipt, key)) problems.push({ line: index + 1, id: receipt.id, reason: "bad_signature", detail: "the signature does not match the signing key" });
     }
   });
-  return { ok: problems.length === 0, entries: lines.length, signed: key !== undefined, problems };
+  if (anchor) {
+    if (lines.length < anchor.entries) {
+      problems.push({ line: lines.length, reason: "chain_broken", detail: `the file has ${lines.length} line(s) but the anchor recorded ${anchor.entries}: lines were removed` });
+    } else if (lines.length === anchor.entries) {
+      const first = parseReceiptLine(lines[0]!);
+      if (first && (first.prev ?? CHAIN_GENESIS) !== anchor.head_prev) {
+        problems.push({ line: 1, id: first.id, reason: "chain_broken", detail: "the first line's prev does not match the anchor: the head was replaced" });
+      }
+      const last = lines.at(-1);
+      if (last !== undefined && sha256(last) !== anchor.tail_sha256) {
+        problems.push({ line: lines.length, reason: "chain_broken", detail: "the last line does not match the anchor: the tail was replaced or truncated" });
+      }
+    } else {
+      const next = parseReceiptLine(lines[anchor.entries]!);
+      if (!next || next.prev !== anchor.tail_sha256) {
+        problems.push({ line: anchor.entries + 1, ...(next && { id: next.id }), reason: "chain_broken", detail: "lines were added outside the store" });
+      }
+    }
+  }
+  return { ok: problems.length === 0, entries: lines.length, signed: key !== undefined, anchored: anchor !== undefined, problems };
 }
 
 // ── 검증 ───────────────────────────────────────────────────────────────────
@@ -509,6 +674,12 @@ function sameArgs(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((v, i) => v === b[i]);
 }
 
+/** 두 상태의 해시 범위가 같은지. 추적되지 않는 파일 내용이 해시에 없으면 비교할 수 없다. */
+function comparable(a: WorkspaceState, b: WorkspaceState): boolean {
+  if (a.untracked_skipped !== undefined || b.untracked_skipped !== undefined) return false;
+  return a.covers.length === b.covers.length && a.covers.every(c => b.covers.includes(c));
+}
+
 function describeFailure(receipt: Receipt): string | undefined {
   if (receipt.failure_reason) return `the run ended with ${receipt.failure_reason}`;
   if (receipt.exit_code !== 0) return `exit code ${receipt.exit_code}`;
@@ -524,7 +695,8 @@ function describeFailure(receipt: Receipt): string | undefined {
  *   missing       이 작업 공간에서 그 명령을 실행한 영수증이 없다
  *   bad_signature 서명 키가 있는데 서명이 맞지 않는다
  *   failed        종료 코드가 0이 아니거나 실패한 시험·오류가 있다
- *   unverifiable  영수증에 작업 공간 상태가 없다(git 저장소가 아니었다)
+ *   unverifiable  영수증에 작업 공간 상태가 없다(git 저장소가 아니었다), 실행 도중 상태가 바뀌었다,
+ *                 또는 해시 범위가 달라 상태를 비교할 수 없다
  *   stale         실행 뒤 작업 공간이 바뀌었다
  *
  * 명령을 다시 실행하지 않는다.
@@ -535,6 +707,8 @@ export async function checkReceipts(input: {
   cwd:      string;
   limits:   WorkspaceLimits;
   key?:     Buffer;
+  /** 같은 스냅샷에서 얻은 체인 검사. 주면 그 결과가 ok여야 통과로 본다. */
+  chain?:   ChainReport;
 }): Promise<CheckReport> {
   const current = await workspaceState(input.cwd, input.limits);
   const realCwd = realPathOf(input.cwd);
@@ -556,8 +730,17 @@ export async function checkReceipts(input: {
     const failure = describeFailure(latest);
     if (failure) { item("failed", failure); continue; }
     if (!latest.workspace || !current) { item("unverifiable", "no workspace state to compare (not a git repository)"); continue; }
+    if (latest.workspace_before && latest.workspace_before.state_digest !== latest.workspace.state_digest) {
+      item("unverifiable", `the workspace changed while the command was running (${latest.started_at}); the result does not describe the state it ran on`);
+      continue;
+    }
+    if (!comparable(latest.workspace, current)) {
+      item("unverifiable", "the hashed scope of the receipt and the current state differ (untracked content was not hashed), so the states cannot be compared");
+      continue;
+    }
     if (latest.workspace.state_digest !== current.state_digest) { item("stale", `the workspace changed after the run at ${latest.started_at}`); continue; }
     item("ok", `passed at ${latest.started_at}`);
   }
-  return { ok: items.every(i => i.verdict === "ok"), cwd: realCwd, items };
+  const chainOk = input.chain === undefined || input.chain.ok;
+  return { ok: items.every(i => i.verdict === "ok") && chainOk, cwd: realCwd, items, ...(input.chain && { chain: input.chain }) };
 }
