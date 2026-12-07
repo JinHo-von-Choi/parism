@@ -44,7 +44,7 @@
 메인 패키지는 `@nerdvana/parism-regex-<os>-<cpu>[-<libc>]` 8종을 `optionalDependencies`로 참조한다. 참조는 **게시 시점에만** 붙는다. 저장소의 `package.json`에는 없어서 `npm ci`가 깨지지 않는다.
 
 1. `native-regex.yml`의 `build`가 8종을 만들어 아티팩트로 올린다
-2. `publish-platforms`가 8종을 OIDC trusted publishing으로 게시한다. `NPM_TOKEN`을 쓰지 않는다. 플랫폼 패키지마다 npm 레지스트리에서 이 워크플로를 신뢰 게시자로 등록해야 한다
+2. `publish-platforms`가 8종을 OIDC trusted publishing으로 게시한다. `NPM_TOKEN`을 쓰지 않는다. 신뢰 게시는 npm 11.5.1 이상에서만 되므로 이 잡은 Node 24를 쓰고, 게시 전에 npm 판본을 확인한다. 플랫폼 패키지마다 npm 레지스트리에서 이 워크플로를 신뢰 게시자로 등록해야 한다
 3. `publish.yml`의 `native-platforms` 잡이 그 판본의 8종을 확인한다. 8종 모두 있으면 `scripts/verify-native-platforms.mjs`로 tarball, 바이너리, 이 호스트에서의 설치와 실행까지 확인하고 메인 패키지가 참조를 붙인다. 하나도 없으면 참조 없이 게시한다. 일부만 있으면 실패한다 — 일부만 실린 메인 패키지는 호스트에 따라 엔진이 조용히 사라진다
 4. `candidate`와 `publish`가 같은 조건으로 참조를 붙여 tarball이 바이트 단위로 같게 한다
 

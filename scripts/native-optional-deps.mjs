@@ -26,7 +26,7 @@
  * 작성일: 2026-12-07
  */
 
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -52,22 +52,48 @@ if (!version || !mode) {
   process.exit(2);
 }
 
-/** 레지스트리에 그 판본이 있는지. */
+/**
+ * 레지스트리에 그 판본이 있는지.
+ *
+ * 조회 자체가 실패한 것은 "없음"이 아니다. 네트워크 오류나 레지스트리 장애를 없음으로 보면
+ * 8종이 전부 없는 것으로 계산되어 엔진 참조가 조용히 빠진 채 게시된다.
+ * 그래서 404만 없음으로 보고, 그 밖의 실패는 호출한 쪽에 알린다.
+ */
 function published(name) {
-  try {
-    const out = execFileSync("npm", ["view", `${name}@${version}`, "version", "--json"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return JSON.parse(out) === version;
-  } catch {
-    return false;
+  const result = spawnSync("npm", ["view", `${name}@${version}`, "version", "--json"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.error) throw new Error(`${name}: npm 을 실행하지 못했다 (${result.error.message})`);
+
+  if (result.status === 0) {
+    try {
+      return JSON.parse(result.stdout) === version;
+    } catch {
+      throw new Error(`${name}: npm view 응답을 읽지 못했다 (${result.stdout.trim().slice(0, 120)})`);
+    }
   }
+
+  const stderr = result.stderr ?? "";
+  if (/E404|404 Not Found/.test(stderr)) return false;
+  const lines  = stderr.split("\n").map((line) => line.trim()).filter(Boolean);
+  const reason = lines.find((line) => /npm error (code|network)/.test(line)) ?? lines.at(-1) ?? `종료 코드 ${result.status}`;
+  throw new Error(`${name}: 레지스트리 조회에 실패했다 (${reason})`);
 }
 
 if (mode === "check") {
-  const names   = NATIVE_PLATFORMS.map(scopedName);
-  const present = names.filter(published);
+  const names = NATIVE_PLATFORMS.map(scopedName);
+  /** @type {string[]} */
+  const present = [];
+  for (const name of names) {
+    try {
+      if (published(name)) present.push(name);
+    } catch (err) {
+      console.error(`플랫폼 패키지 확인에 실패했다: ${err instanceof Error ? err.message : String(err)}`);
+      console.error("조회 오류를 '없음'으로 계산하면 엔진 참조가 빠진 채 게시된다. 게시하지 않는다.");
+      process.exit(1);
+    }
+  }
   const missing = names.filter((name) => !present.includes(name));
 
   let available;

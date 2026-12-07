@@ -73,7 +73,7 @@ try {
       /** 파일 이름은 그 패키지의 플랫폼이 정한다 — 이 호스트가 아니다. */
       const binaryName = platform.os.includes("win32") ? "parism-regex.exe" : "parism-regex";
       const binary = path.join(unpack, "package", "bin", binaryName);
-      if (!existsSync(binary)) failures.push(`${name}: bin/parism-regex 가 없다`);
+      if (!existsSync(binary)) failures.push(`${name}: bin/${binaryName} 가 없다`);
       else console.log(`${name}@${version}: tarball 확인`);
     } catch (err) {
       failures.push(`${name}@${version}: 받을 수 없다 (${err instanceof Error ? err.message : String(err)})`);
@@ -86,11 +86,6 @@ try {
     failures.push(`이 호스트(${process.platform}-${process.arch}, libc=${hostLibc()})에 맞는 플랫폼 패키지가 목록에 없다`);
   } else {
     try {
-    /** 이 호스트의 플랫폼 패키지는 실제로 설치해서 바이너리를 돌려 본다. */
-    const host = hostPlatform();
-    if (!host) {
-      failures.push(`이 호스트(${process.platform}-${process.arch}, libc=${hostLibc()})에 맞는 플랫폼 패키지가 목록에 없다`);
-    } else {
       const project = path.join(work, "host-install");
       execFileSync("sh", ["-c", `mkdir -p ${project} && cd ${project} && npm init -y >/dev/null`], { stdio: "inherit" });
       execFileSync("npm", ["install", `${scopedName(host)}@${version}`, "--ignore-scripts", "--no-audit", "--no-fund"], { cwd: project, stdio: "inherit" });
@@ -103,7 +98,6 @@ try {
         if (run.status !== 0) failures.push(`${scopedName(host)}: 바이너리가 정상 종료하지 않았다 (status=${run.status})`);
         else console.log(`${scopedName(host)}@${version}: 설치와 실행 확인`);
       }
-    }
     } catch (err) {
       const message = err instanceof Error ? err.message.split("\n")[0] : String(err);
       failures.push(`${scopedName(host)}@${version}: 설치하지 못했다 (${message})`);

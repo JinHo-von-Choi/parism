@@ -193,12 +193,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Use Node.js 22
+      - name: Use Node.js 24
         uses: actions/setup-node@v7
         with:
-          node-version: 22
+          node-version: 24
           registry-url: "https://registry.npmjs.org"
           cache: npm
+
+      # 신뢰 게시는 npm 11.5.1 이상에서만 된다. 번들 npm 이 그보다 낮으면 게시가 인증에서 실패한다.
+      - name: Check npm supports trusted publishing
+        run: |
+          set -euo pipefail
+          node -e "const v=process.argv[1].split('.').map(Number); const ok = v[0] > 11 || (v[0] === 11 && (v[1] > 5 || (v[1] === 5 && v[2] >= 1))); if (!ok) { console.error('npm ' + process.argv[1] + ' 은 신뢰 게시를 지원하지 않는다 (11.5.1 이상 필요)'); process.exit(1); }" "$(npm --version)"
+          echo "npm $(npm --version)"
 
       - name: Download all platform packages
         uses: actions/download-artifact@v8
@@ -233,8 +240,13 @@ jobs:
                        parism-regex-linux-x64-gnu parism-regex-linux-x64-musl \
                        parism-regex-linux-arm64-gnu parism-regex-linux-arm64-musl \
                        parism-regex-win32-x64-msvc parism-regex-win32-ia32-msvc; do
-              CODE="$(curl -s -o /dev/null -w '%{http_code}' \
-                "https://registry.npmjs.org/@nerdvana%2F${pkg}" || true)"
+              # 판본이 아니라 **그 판본의 tarball** 까지 본다. 메타데이터만 도착한 중간 상태를 통과시키지 않는다.
+              MANIFEST="$(curl -s "https://registry.npmjs.org/@nerdvana%2F${pkg}/${VERSION}" || true)"
+              TARBALL="$(printf '%s' "$MANIFEST" | node -e "let s='';process.stdin.on('data',d=>s+=d).on('end',()=>{try{console.log(JSON.parse(s).dist?.tarball ?? '')}catch{console.log('')}})" || true)"
+              CODE="000"
+              if [ -n "$TARBALL" ]; then
+                CODE="$(curl -s -o /dev/null -w '%{http_code}' "$TARBALL" || true)"
+              fi
               [ "$CODE" = "200" ] || MISSING="${MISSING} ${pkg}"
             done
             if [ -z "$MISSING" ]; then
