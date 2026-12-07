@@ -207,12 +207,33 @@ jobs:
           node -e "const v=process.argv[1].split('.').map(Number); const ok = v[0] > 11 || (v[0] === 11 && (v[1] > 5 || (v[1] === 5 && v[2] >= 1))); if (!ok) { console.error('npm ' + process.argv[1] + ' 은 신뢰 게시를 지원하지 않는다 (11.5.1 이상 필요)'); process.exit(1); }" "$(npm --version)"
           echo "npm $(npm --version)"
 
+      # 아티팩트마다 내용물이 루트에 실려 있다. 합치면 8종의 package.json 이 한 폴더에 겹치고
+      # 게시 루프가 찾는 packages/parism-regex-*/ 디렉터리가 하나도 생기지 않는다.
       - name: Download all platform packages
         uses: actions/download-artifact@v8
         with:
           path: packages
           pattern: parism-regex-*
-          merge-multiple: true
+          merge-multiple: false
+
+      # 8종이 모두 풀렸는지, 각 패키지의 이름과 판본이 태그와 맞는지 확인한다.
+      # 하나라도 빠지면 게시 루프가 아무것도 게시하지 않은 채 지나가고 메인 패키지는 엔진 없이 게시된다.
+      - name: Verify all platform packages are present
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          COUNT=0
+          for dir in packages/parism-regex-*/; do
+            [ -d "$dir" ] || { echo "::error::플랫폼 패키지 디렉터리가 하나도 없다"; exit 1; }
+            PKG="$(basename "$dir")"
+            NAME="$(node -p "require('./${dir}package.json').name")"
+            PKG_VERSION="$(node -p "require('./${dir}package.json').version")"
+            [ "$NAME" = "@nerdvana/$PKG" ] || { echo "::error::${dir} 의 패키지 이름이 ${NAME} 이다"; exit 1; }
+            [ "$PKG_VERSION" = "$VERSION" ] || { echo "::error::${NAME} 의 판본이 ${PKG_VERSION} 이다 (태그 ${VERSION})"; exit 1; }
+            COUNT=$((COUNT + 1))
+          done
+          [ "$COUNT" -eq 8 ] || { echo "::error::플랫폼 패키지가 ${COUNT}종만 풀렸다 (8종이어야 한다)"; exit 1; }
+          echo "플랫폼 패키지 8종 확인"
 
       # 플랫폼 패키지 8종이 **먼저** 레지스트리에 있어야 한다.
       # 메인 패키지가 이들을 optionalDependencies 로 참조하니까 — 순서가 뒤집히면 설치가 빠진다.
