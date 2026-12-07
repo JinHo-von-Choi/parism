@@ -12,6 +12,7 @@
 - MCP SDK를 v2(`@modelcontextprotocol/server` 2.4.0)로 올렸다. stdio는 `serveStdio`가 연결마다 시대를 정하고 2025-era(`initialize`)와 2026-07-28(`server/discover`)을 모두 받는다.
 - 두 시대 통신 시험(`tests/server-eras.test.ts`): 메모리 전송 2025-era, `createMcpHandler` + 고정 2026-07-28 클라이언트, stdio 자식 프로세스의 양쪽 시작 교환.
 - MCP 공식 Tasks 확장(`io.modelcontextprotocol/tasks`)을 구현했다. 요청별 능력으로 이 확장을 선언한 클라이언트에는 `run(mode: "task")`이 `{ task: ... }` 봉투 대신 태스크 핸들(`resultType: "task"`, `taskId`)을 돌려준다. 이후 `tasks/get`이 상태와 최종 결과(`result`)를, `tasks/cancel`이 취소를, `tasks/update`가 빈 확인을 돌려준다. 선언하지 않은 클라이언트는 봉투를 그대로 받는다.
+- `subscriptions/listen`으로 태스크 상태 알림(`notifications.taskIds`)을 요청하면서 `io.modelcontextprotocol/tasks` 확장을 선언하지 않은 클라이언트는 `-32021`로 거절된다. 확장을 선언한 요청과 태스크 알림을 요청하지 않는 구독은 그대로 처리된다.
 - Tasks 확장은 2026-07-28 연결에만 켜진다. 2025-era 연결은 봉투에 능력을 실어도 핸들을 받지 않고, `tasks/*`는 필요한 능력을 알리며 `-32021`로 거절된다. 진입 계층이 2025-era로 정한 인스턴스는 봉투에 2026 판본을 실어도 켜지지 않는다. `ttlMs`는 남은 시간이 아니라 생성 시점부터의 만료 기간이고, 실행 시간 제한이 무제한이면 `null`이다. `tasks/get`의 결과는 `mcp.max_response_bytes` 안으로 줄이고, 남은 예산이 최소 봉투보다 작으면 결과를 싣지 않고 상태만 돌려준다. 서비스 식별자(`svc_`)는 `tasks/*`로 받지 않는다. `tasks/update`는 `inputResponses`가 있어야 한다.
 
 ### Removed

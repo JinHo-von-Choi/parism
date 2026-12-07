@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-import { serveStdio }        from "@modelcontextprotocol/server/stdio";
+import { serveStdio, StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import { createServer }      from "./server.js";
+import { TaskNotificationGuardTransport } from "./mcp/task-listen-guard.js";
 import { loadConfigMultiLayer } from "./config/loader.js";
 import { createRegistry }       from "./parsers/index.js";
 import { createCli }            from "./cli.js";
@@ -27,7 +28,9 @@ async function startMcpServer(): Promise<void> {
   }
 
   /** 연결마다 서버를 하나씩 만든다. 연결을 여는 교환이 이 연결의 프로토콜 시대를 정하고, 그 시대를 팩토리가 받는다. */
-  await serveStdio((ctx) => createServer(config, registry, { era: ctx.era }));
+  await serveStdio((ctx) => createServer(config, registry, { era: ctx.era }), {
+    transport: new TaskNotificationGuardTransport(new StdioServerTransport()),
+  });
 }
 
 async function startCli(): Promise<void> {
