@@ -207,29 +207,34 @@ jobs:
           node -e "const v=process.argv[1].split('.').map(Number); const ok = v[0] > 11 || (v[0] === 11 && (v[1] > 5 || (v[1] === 5 && v[2] >= 1))); if (!ok) { console.error('npm ' + process.argv[1] + ' 은 신뢰 게시를 지원하지 않는다 (11.5.1 이상 필요)'); process.exit(1); }" "$(npm --version)"
           echo "npm $(npm --version)"
 
-      # 아티팩트마다 내용물이 루트에 실려 있다. 합치면 8종의 package.json 이 한 폴더에 겹치고
-      # 게시 루프가 찾는 packages/parism-regex-*/ 디렉터리가 하나도 생기지 않는다.
+      # 아티팩트마다 내용물이 루트에 실려 있다. 합치면 8종의 package.json 이 한 폴더에 겹친다.
+      # 저장소에는 packages/parism-regex-*/package.json 이 추적되어 있으므로 같은 경로에 풀면
+      # 빌드된 아티팩트와 저장소 사본이 섞여, 아티팩트가 빠져도 개수 검사가 통과한다.
+      # 그래서 체크아웃과 겹치지 않는 경로에 풀고 그 경로만 센다.
       - name: Download all platform packages
         uses: actions/download-artifact@v8
         with:
-          path: packages
+          path: platform-artifacts
           pattern: parism-regex-*
           merge-multiple: false
 
-      # 8종이 모두 풀렸는지, 각 패키지의 이름과 판본이 태그와 맞는지 확인한다.
+      # 8종이 모두 풀렸는지, 각 패키지의 이름과 판본이 태그와 맞는지, 엔진 바이너리가 실렸는지 확인한다.
       # 하나라도 빠지면 게시 루프가 아무것도 게시하지 않은 채 지나가고 메인 패키지는 엔진 없이 게시된다.
       - name: Verify all platform packages are present
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
           COUNT=0
-          for dir in packages/parism-regex-*/; do
-            [ -d "$dir" ] || { echo "::error::플랫폼 패키지 디렉터리가 하나도 없다"; exit 1; }
+          for dir in platform-artifacts/parism-regex-*/; do
+            [ -d "$dir" ] || { echo "::error::아티팩트 디렉터리가 하나도 없다"; exit 1; }
             PKG="$(basename "$dir")"
             NAME="$(node -p "require('./${dir}package.json').name")"
             PKG_VERSION="$(node -p "require('./${dir}package.json').version")"
             [ "$NAME" = "@nerdvana/$PKG" ] || { echo "::error::${dir} 의 패키지 이름이 ${NAME} 이다"; exit 1; }
             [ "$PKG_VERSION" = "$VERSION" ] || { echo "::error::${NAME} 의 판본이 ${PKG_VERSION} 이다 (태그 ${VERSION})"; exit 1; }
+            BIN="${dir}bin/parism-regex"
+            case "$PKG" in *win32*) BIN="${BIN}.exe";; esac
+            [ -f "$BIN" ] || { echo "::error::${NAME} 에 ${BIN} 가 없다"; exit 1; }
             COUNT=$((COUNT + 1))
           done
           [ "$COUNT" -eq 8 ] || { echo "::error::플랫폼 패키지가 ${COUNT}종만 풀렸다 (8종이어야 한다)"; exit 1; }
@@ -244,7 +249,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          for dir in packages/parism-regex-*/; do
+          for dir in platform-artifacts/parism-regex-*/; do
             NAME="$(node -p "require('./${dir}package.json').name")"
             echo "::group::publishing ${NAME}@${VERSION}"
             npm publish "./${dir}" --access public --provenance
