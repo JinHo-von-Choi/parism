@@ -110,10 +110,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # 감사에는 설치 창을 적용하지 않는다. 창이 보안 수정을 막으면 감사가 통과해도
+      # 취약한 판본이 남는다. 완화 절차는 docs/release-policy.md에 있다.
       - name: Audit production dependencies
+        env:
+          NPM_CONFIG_MIN_RELEASE_AGE: "0"
         run: npm audit --omit=dev --audit-level=high
 
       - name: Audit development dependencies
+        env:
+          NPM_CONFIG_MIN_RELEASE_AGE: "0"
         run: npm audit --audit-level=critical
 
       # 릴리스 아티팩트에 첨부할 SBOM. CycloneDX 1.5.

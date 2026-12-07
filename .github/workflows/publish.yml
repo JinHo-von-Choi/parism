@@ -29,10 +29,38 @@ jobs:
       - run: npm run build
       - run: npm test
 
+  # 네이티브 정규식 엔진 플랫폼 패키지가 이 판본으로 게시되어 있는지 확인한다.
+  # 8종 모두 있으면 메인 패키지가 optionalDependencies 로 참조하고, 하나도 없으면 참조하지 않는다.
+  # 일부만 있으면 실패한다 — 일부만 실린 메인 패키지는 호스트에 따라 엔진이 조용히 사라진다.
+  native-platforms:
+    name: 네이티브 플랫폼 패키지 확인
+    runs-on: ubuntu-latest
+    outputs:
+      available: ${{ steps.check.outputs.available }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Use Node.js 24
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          registry-url: "https://registry.npmjs.org"
+          package-manager-cache: false
+
+      - name: Check platform packages
+        id: check
+        run: node scripts/native-optional-deps.mjs --check --version "${GITHUB_REF_NAME#v}"
+
+      # 메인 게시의 선행 조건이다. 8종을 그 판본 그대로 받아 바이너리까지 확인한다.
+      - name: Verify platform packages install
+        if: steps.check.outputs.available == 'true'
+        run: node scripts/verify-native-platforms.mjs "${GITHUB_REF_NAME#v}"
+
   # 후보 tarball을 **한 번** 만들고, 그 파일로 감사와 스모크를 한다.
   # 게시 잡은 같은 SHA에서 다시 만든 tarball의 해시가 후보와 같은지 확인한 뒤에만 게시한다.
   candidate:
     name: 후보 tarball
+    needs: native-platforms
     runs-on: ubuntu-latest
     outputs:
       sha:       ${{ steps.meta.outputs.sha }}
@@ -68,11 +96,22 @@ jobs:
         run: npx vitest run tests/fixtures/regex-byte-identity.test.ts
 
       # 저장소 트리 감사. 실패 조건은 임계값이다.
+      # 설치 창을 적용하지 않는다 — 창이 보안 수정을 막으면 감사가 통과해도 취약한 판본이 남는다.
       - name: Audit production dependencies
+        env:
+          NPM_CONFIG_MIN_RELEASE_AGE: "0"
         run: npm audit --omit=dev --audit-level=high
 
       - name: Audit development dependencies
+        env:
+          NPM_CONFIG_MIN_RELEASE_AGE: "0"
         run: npm audit --audit-level=critical
+
+      # 플랫폼 패키지 8종이 이 판본으로 게시되어 있을 때만 메인 패키지가 참조한다.
+      # 없는데 참조하면 npm ci 가 lock 파일과 어긋났다고 실패한다.
+      - name: Attach native optional dependencies
+        if: needs.native-platforms.outputs.available == 'true'
+        run: node scripts/native-optional-deps.mjs --apply --version "${GITHUB_REF_NAME#v}"
 
       - name: Pack candidate tarball
         id: pack
@@ -124,7 +163,7 @@ jobs:
         run: node scripts/verify-consumer.mjs "artifact/${{ needs.candidate.outputs.tarball }}"
 
   publish:
-    needs: [candidate, consumer]
+    needs: [candidate, consumer, native-platforms]
     runs-on: ubuntu-latest
     environment: release
     permissions:
@@ -148,6 +187,11 @@ jobs:
         with:
           name: candidate
           path: artifact
+
+      # 후보와 같은 조건으로 플랫폼 패키지를 참조시킨다. 후보와 게시 tarball이 같아야 한다.
+      - name: Attach native optional dependencies
+        if: needs.native-platforms.outputs.available == 'true'
+        run: node scripts/native-optional-deps.mjs --apply --version "${GITHUB_REF_NAME#v}"
 
       # 후보와 같은 SHA·같은 npm에서 다시 만든 tarball이 후보와 바이트 단위로 같은지 확인한다.
       # 다르면 게시하지 않는다 — 감사한 파일과 게시하는 파일이 같아야 한다.

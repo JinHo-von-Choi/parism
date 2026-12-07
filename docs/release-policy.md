@@ -29,12 +29,28 @@
 
 - **감사**: 저장소 트리는 `--omit=dev --audit-level=high`와 `--audit-level=critical`, 후보 tarball의 소비자 트리는 `npm audit --json`의 `metadata.vulnerabilities.total === 0`
 - **SBOM**: `audit` 잡이 CycloneDX 1.5 SBOM을 만들어 아티팩트로 올린다
-- **min-release-age**: 기본으로 켜지 않는다. 켜면 외부 긴급 패치를 설치할 수 없으므로, 도입할 때는 (1) 정확한 패키지의 한시 예외 절차와 (2) 감사 실행 시 `NPM_CONFIG_MIN_RELEASE_AGE=0` 완화를 먼저 정한다
-- **OSV-Scanner**: 도입하지 않았다. `npm audit` 대비 추가로 잡는 권고를 측정하지 않았고, 두 번째 필수 게이트로 넣을 근거가 아직 없다
+- **min-release-age**: 저장소 `.npmrc`에 `min-release-age=3`을 켰다. npm 11.10.0부터 지원하는 설정이고 단위는 일이다. 새로 게시된 판본을 3일 동안 설치하지 않는다
+  - **한시 예외**: 보안 수정이 3일 안에 필요하면 그 패키지 이름만 `.npmrc`의 `min-release-age-exclude[]`에 적는 PR을 올린다. PR 본문에 권고 ID, 사유, 예외를 끝낼 날짜를 적고 끝나면 다시 뺀다. 와일드카드로 범위를 넓히지 않는다
+  - **감사 완화**: CI와 게시 워크플로의 `npm audit` 스텝은 `NPM_CONFIG_MIN_RELEASE_AGE=0`으로 실행한다. 창이 보안 수정을 막으면 감사가 통과해도 취약한 판본이 남기 때문이다
+  - **Dependabot**: 버전 업데이트 기본 대기 3일과 같은 창이다
+- **OSV-Scanner**: 두 번째 필수 게이트로 넣지 않는다. 2026-12-07에 `package-lock.json`의 179개 패키지를 OSV `querybatch`로 조회해 `npm audit --json`과 비교했고, 두 쪽 모두 권고 0건이라 추가로 잡는 것이 없었다. 의존성 트리가 바뀌면 같은 비교를 다시 돌리고, 추가로 잡는 권고가 있을 때만 게이트로 올린다
 
 ## MCP 프로토콜
 
 `serveStdio`가 연결마다 시대를 정한다. 2025-era(`initialize`)와 2026-07-28(`server/discover`)을 모두 받는다. 한 연결은 한 시대만 쓴다 — 2025-era로 연 연결에 `server/discover`를 보내면 `-32601`이다.
+
+## 네이티브 정규식 엔진 플랫폼 패키지
+
+메인 패키지는 `@nerdvana/parism-regex-<os>-<cpu>[-<libc>]` 8종을 `optionalDependencies`로 참조한다. 참조는 **게시 시점에만** 붙는다. 저장소의 `package.json`에는 없어서 `npm ci`가 깨지지 않는다.
+
+1. `native-regex.yml`의 `build`가 8종을 만들어 아티팩트로 올린다
+2. `publish-platforms`가 8종을 OIDC trusted publishing으로 게시한다. `NPM_TOKEN`을 쓰지 않는다. 플랫폼 패키지마다 npm 레지스트리에서 이 워크플로를 신뢰 게시자로 등록해야 한다
+3. `publish.yml`의 `native-platforms` 잡이 그 판본의 8종을 확인한다. 8종 모두 있으면 `scripts/verify-native-platforms.mjs`로 tarball, 바이너리, 이 호스트에서의 설치와 실행까지 확인하고 메인 패키지가 참조를 붙인다. 하나도 없으면 참조 없이 게시한다. 일부만 있으면 실패한다 — 일부만 실린 메인 패키지는 호스트에 따라 엔진이 조용히 사라진다
+4. `candidate`와 `publish`가 같은 조건으로 참조를 붙여 tarball이 바이트 단위로 같게 한다
+
+순서 주의: `publish.yml`이 `native-regex.yml`보다 먼저 끝나면 그 판본은 엔진 없이 게시된다. 같은 판본은 다시 게시할 수 없으므로, 엔진을 실으려면 `native-regex.yml`의 플랫폼 게시가 끝난 뒤에 게시 워크플로를 실행한다.
+
+현재는 플랫폼 패키지를 게시하지 않는다. 엔진 없이 게시되는 상태가 기본이다.
 
 ## 되돌리기
 
