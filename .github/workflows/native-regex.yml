@@ -95,38 +95,46 @@ jobs:
         include:
           # 리눅스 — ubuntu 러너에서 네이티브 빌드.
           - package: parism-regex-linux-x64-gnu
+            os: linux
             target: x86_64-unknown-linux-gnu
             runner: ubuntu-latest
             cross: "false"
           # 리눅스 크로스 — 컨테이너 안에서 빌드한다.
           # 컨테이너는 `cross` 가 관리하므로 러너 안의 node 는 그대로 쓸 수 있다.
           - package: parism-regex-linux-arm64-gnu
+            os: linux
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-latest
             cross: "true"
           - package: parism-regex-linux-x64-musl
+            os: linux
             target: x86_64-unknown-linux-musl
             runner: ubuntu-latest
             cross: "true"
           - package: parism-regex-linux-arm64-musl
+            os: linux
             target: aarch64-unknown-linux-musl
             runner: ubuntu-latest
             cross: "true"
           # macOS — 크로스 빌드 도구가 필요해서 **네이티브 러너**에서 만든다.
           - package: parism-regex-darwin-x64
+            os: darwin
             target: x86_64-apple-darwin
             runner: macos-13
             cross: "false"
           - package: parism-regex-darwin-arm64
+            os: darwin
             target: aarch64-apple-darwin
             runner: macos-14
             cross: "false"
           # Windows — MSVC 툴체인이 러너에 이미 있다.
           - package: parism-regex-win32-x64-msvc
+            os: win32
             target: x86_64-pc-windows-msvc
             runner: windows-latest
             cross: "false"
           - package: parism-regex-win32-ia32-msvc
+            os: win32
             target: i686-pc-windows-msvc
             runner: windows-latest
             cross: "false"

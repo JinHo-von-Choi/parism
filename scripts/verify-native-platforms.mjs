@@ -70,7 +70,9 @@ try {
       const manifest = JSON.parse(readFileSync(path.join(unpack, "package", "package.json"), "utf8"));
       if (manifest.version !== version) failures.push(`${name}: tarball 판본 ${manifest.version} != 요청 ${version}`);
 
-      const binary = path.join(unpack, "package", "bin", process.platform === "win32" ? "parism-regex.exe" : "parism-regex");
+      /** 파일 이름은 그 패키지의 플랫폼이 정한다 — 이 호스트가 아니다. */
+      const binaryName = platform.os.includes("win32") ? "parism-regex.exe" : "parism-regex";
+      const binary = path.join(unpack, "package", "bin", binaryName);
       if (!existsSync(binary)) failures.push(`${name}: bin/parism-regex 가 없다`);
       else console.log(`${name}@${version}: tarball 확인`);
     } catch (err) {
