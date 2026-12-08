@@ -7,6 +7,8 @@
 
 ## [Unreleased]
 
+## [3.0.4] - 2026-12-08
+
 ### Added
 
 - MCP SDK를 v2(`@modelcontextprotocol/server` 2.4.0)로 올렸다. stdio는 `serveStdio`가 연결마다 시대를 정하고 2025-era(`initialize`)와 2026-07-28(`server/discover`)을 모두 받는다.
