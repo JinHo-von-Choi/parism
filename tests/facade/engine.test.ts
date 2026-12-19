@@ -1,4 +1,4 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import { unlink, writeFile }    from "node:fs/promises";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir }                     from "node:os";
@@ -323,6 +323,42 @@ describe("ParismEngine.runPaged() 실행 결과 재사용", () => {
     expect(first.page_info?.cache?.hit).toBe(false);
     expect(second.page_info?.cache?.hit).toBe(true);
     expect(second.page_info?.total_lines).toBe(first.page_info?.total_lines);
+  });
+
+  it("원문 페이지도 일반 실행과 같은 시간대 대입을 적용한다", async () => {
+    vi.stubEnv("TZ", "UTC");
+    try {
+      const engine = engineFor(TMP_ROOT);
+      const opts = { cwd: TMP_ROOT, command: "TZ=Asia/Seoul date +%z" };
+      const plain = await engine.run("", { ...opts, include_raw: true });
+      const page = await engine.runPaged("", { ...opts, page: 0 });
+      expect(plain.stdout.raw.trim()).toBe("+0900");
+      expect(page.stdout.raw).toBe(plain.stdout.raw);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("환경 대입 순서가 달라도 캐시를 쓰고 값이 다르면 새로 실행한다", async () => {
+    const engine = engineFor(TMP_ROOT);
+    const read = (prefix: string, page: number) => engine.runPaged("", {
+      cwd: TMP_ROOT, command: `${prefix} date '+first%n%z'`, page, page_size: 1,
+    });
+    await read("env CI=1 TZ=UTC", 0);
+    const same = await read("TZ=UTC CI=1", 1);
+    expect(same.page_info?.cache?.hit).toBe(true);
+    expect(same.stdout.raw.trim()).toBe("+0000");
+    const changed = await read("env CI=1 TZ=Asia/Seoul", 1);
+    expect(changed.page_info?.cache?.hit).toBe(false);
+    expect(changed.stdout.raw.trim()).toBe("+0900");
+  });
+
+  it("두 경로 모두 허용하지 않는 환경 대입을 실행 전에 거절한다", async () => {
+    const engine = engineFor(TMP_ROOT);
+    const opts = { cwd: TMP_ROOT, command: "env PATH=ignored date +%z" };
+    for (const method of ["run", "runPaged"] as const) {
+      expect(await engine[method]("", opts)).toMatchObject({ ok: false, failure: { reason: "unsupported_shell_operator" } });
+    }
   });
 
   it("page 0 을 다시 요청하면 새로 실행한다", async () => {

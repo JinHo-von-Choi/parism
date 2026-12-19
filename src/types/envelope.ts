@@ -171,6 +171,9 @@ export interface ResponseEnvelope {
    * query_result에 주면 재실행 없이 나머지를 읽는다.
    */
   result_id?:  string;
+  budget?: import("../engine/budget/index.js").BudgetReport;
+  omission?: import("../engine/budget/index.js").Omission[];
+  continuation?: import("../engine/budget/index.js").Continuation;
   /** 응답을 줄였을 때 나머지를 읽는 방법 */
   _hint?:      string;
   /** 로컬 저장소를 바꾼 git 실행 뒤의 상태 요약 */

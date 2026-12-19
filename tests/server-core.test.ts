@@ -71,6 +71,19 @@ describe("core 표면", () => {
     expect(ex.body).toMatchObject({ ok: true });
   });
 
+  it("한 행도 담지 못한 커서는 예산을 늘려 같은 위치에서 재시도한다", async () => {
+    const first = await call("run", { command: "ls -l", cwd: dir, options: { budget: { max_tokens: 2000 } } });
+    const { result_id, cursor, total, rows_left } = first.body.continuation as import("../src/engine/budget/index.js").Continuation;
+    const read = (max_tokens: number) => call("query_result", { result_id, cursor, options: { budget: { max_tokens } } });
+    const small = await read(100);
+    expect(small.isError).toBe(true);
+    expect(small.body).toMatchObject({ ok: false, reason: "budget_too_small" });
+    expect(small.body.continuation).toBeUndefined();
+    const next = await read(1400);
+    expect(next.body.offset).toBe(total - rows_left);
+    expect(next.body.returned).toBeGreaterThan(0);
+  });
+
   it("고급 옵션은 options 객체로 받고, 모르는 옵션은 도구 오류다", async () => {
     const r = await call("run", { command: "ls -la", cwd: dir, options: { include_raw: true, contract_version: "next", limit: 1 } as never });
     expect(r.isError).toBe(true);

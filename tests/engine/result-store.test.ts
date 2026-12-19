@@ -75,6 +75,63 @@ function stored(id: string, bytes: number, ageMs = 0): StoredResult {
 }
 
 describe("결과 저장소", () => {
+  const page = (result_id: string, rows: unknown[]) => ({
+    rows, binding: { result_id, policy: "p", schema_version: "1", content_hash: "h" },
+  });
+
+  it("전체 결과의 행을 공유하는 페이지에는 커서 정보의 크기만 더하고 모두 함께 지운다", () => {
+    const store = new ResultStore();
+    const saved = page("r1", [{ name: "sample" }]);
+    store.put({ ...stored("r1", 200), parsed: { entries: saved.rows } });
+    expect(store.putPage(saved).retained).toBe(true);
+    expect(store.bytes).toBe(200 + Buffer.byteLength(JSON.stringify(saved.binding)));
+    expect(store.size).toBe(1);
+    store.clear();
+    expect(store.getPage("r1")).toMatchObject({ found: false, reason: "unknown_id" });
+    expect(store.bytes).toBe(0);
+  });
+
+  it("페이지 조회도 LRU를 갱신하고 전체 바이트 한도로 퇴출된 페이지를 되살리지 않는다", () => {
+    const store = new ResultStore({ ...DEFAULT_RESULT_STORE_LIMITS, maxBytesTotal: 300 });
+    const saved = page("p", ["x"]);
+    store.putPage(saved);
+    store.put(stored("a", 130));
+    store.getPage("p");
+    store.put(stored("b", 130));
+    expect(store.get("a")).toMatchObject({ reason: "evicted" });
+    expect(store.getPage("p").found).toBe(true);
+    store.put(stored("c", 300));
+    expect(store.getPage("p")).toMatchObject({ reason: "evicted" });
+    expect(store.putPage(saved).retained).toBe(false);
+  });
+
+  it("페이지 추가 실패는 전체 결과를 보존하고 전체 교체 실패는 이전 데이터를 지운다", () => {
+    const store = new ResultStore({ ...DEFAULT_RESULT_STORE_LIMITS, maxBytesPerResult: 250 });
+    store.put(stored("r", 100));
+    expect(store.putPage(page("r", ["x".repeat(250)])).retained).toBe(false);
+    expect(store.get("r").found).toBe(true);
+    expect(store.bytes).toBe(100);
+    expect(store.putPage(page("r", ["x"])).retained).toBe(true);
+    expect(store.put(stored("r", 251)).retained).toBe(false);
+    expect(store.get("r")).toMatchObject({ found: false, reason: "evicted" });
+    expect(store.getPage("r")).toMatchObject({ found: false, reason: "evicted" });
+    expect(store.bytes).toBe(0);
+  });
+
+  it("보관하지 않은 전체 결과나 페이지를 조회해도 퇴출 순서는 그대로다", () => {
+    for (const pageOnly of [true, false]) {
+      const store = new ResultStore({ ...DEFAULT_RESULT_STORE_LIMITS, maxEntries: 2 });
+      if (pageOnly) store.putPage(page("first", ["x"]));
+      else store.put(stored("first", 10));
+      store.put(stored("second", 10));
+      if (pageOnly) expect(store.get("first")).toMatchObject({ reason: "not_retained" });
+      else expect(store.getPage("first")).toMatchObject({ found: true, result: undefined });
+      store.put(stored("third", 10));
+      expect(store.get("first")).toMatchObject({ reason: "evicted" });
+      expect(store.get("second").found).toBe(true);
+    }
+  });
+
   it("한도 안이면 보관하고 되돌려준다", async () => {
     const store = new ResultStore();
     expect(store.put(stored("r1", 100)).retained).toBe(true);

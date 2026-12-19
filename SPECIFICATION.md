@@ -164,7 +164,8 @@ src/index.ts        (진입점 — MCP 서버 / CLI 분기)
 - `page_info.requested_page_size`: 요청한 `page_size`가 `guard.max_page_size`를 넘어 줄였을 때만 있는 원래 요청값. `guard.default_page_size`는 설정을 읽을 때 `max_page_size` 이하로 줄이므로 `page_size`를 주지 않은 요청에는 나타나지 않는다
 - `page_info.total_lines`: stdout 전체 줄 수
 - `page_info.has_next`: 다음 페이지 존재 여부
-- `page_info.cache`: `{ hit, age_ms }`. `page=0`은 항상 새로 실행해 저장하고, `page>0`은 같은 (명령, 인자, 실경로 cwd) 결과가 30초 안에 있으면 재실행 없이 재사용한다. 최대 16항목, LRU
+- `page_info.cache`에는 `{ hit, age_ms }`가 들어간다. `page=0`은 항상 새로 실행한다. `page>0`은 명령, 인자, 실경로 cwd, `includeDiff`, 파이프 단계, 표준 오류 처리, 환경 대입이 같은 성공 결과를 30초 동안 재사용한다. 캐시는 최근 사용 순으로 최대 16건을 보관한다.
+- 명령 앞의 허용된 환경 대입은 일반 실행과 동일하게 적용한다. 변수 순서는 캐시 일치 여부에 영향을 주지 않는다. 변수 미지정과 빈 값 지정은 구분한다.
 
 ### 2.3 describe
 
@@ -541,7 +542,10 @@ compact 는 **값을 보존하지 않는다면 압축하지 않는다.**
 
 - `required_fields` 는 모든 반환 행에서 보존해야 할 필드다. 내장 파서가 정의한 행 identity 도 생략하지 않는다.
 - 예산이 최소 봉투(약 1,200 토큰)에 못 미치면 **실행 전에** `failure = { kind: "config", reason: "budget_too_small" }` 로 거절한다. 실행해 놓고 나서야 알리면 명령만 돌고 아무 값도 못 받는 결과가 된다.
-- **필수 필드가 없으면 조용히 일부만 내보내지 않는다.** 명시적으로 실패한다 — 부분 성공은 조용한 손실이다.
+- 기본값인 `overflow: "page"`에서 원문 때문에 파싱 결과를 한 행도 담을 수 없으면 원문을 생략하고 `omission`까지 포함해 다시 계산한다. 그래도 첫 행이나 필수 응답 필드가 들어가지 않으면 `budget_exceeded`로 실패한다. 행으로 나눌 수 없는 값에도 같은 상한을 적용한다.
+- `overflow: "error"`에서는 전체 결과가 예산을 넘으면 즉시 `budget_exceeded`로 실패한다.
+- 실행 후 예산 오류가 발생하면 `ok=false`, `budget.budget_met=false`와 `budget.error`를 반환한다. 실행이나 파싱 실패가 있으면 원래 `failure`를 유지하고, 그 외에는 `failure.reason`에 예산 오류를 표시한다. 종료 코드를 유지하고, 원문과 파싱 결과는 비우며 커서를 발급하지 않는다. 전체 결과를 보관했다면 `review.retained`와 `result_id`가 남아 있으므로 `query_result`로 필요한 행만 조회할 수 있다.
+- 반환 행에 필수 필드가 빠지면 `failure.reason="required_field_missing"`으로 실패한다.
 
 응답에 `budget` 보고와 `omission` 목록이 실린다.
 
@@ -550,7 +554,8 @@ compact 는 **값을 보존하지 않는다면 압축하지 않는다.**
 | `budget.requested` | 요청한 상한과 토크나이저 |
 | `budget.measured_tokens` | 최종 payload 를 실제로 센 수 |
 | `budget.tokenizer_id` / `tokenizer_version` | 어느 토크나이저로 셌는지 |
-| `budget.budget_met` | 상한 안에 들어갔는지 |
+| `budget.budget_met` | 결과가 상한 안에 들어갔는지 |
+| `budget.error` | 결과를 반환하지 못한 사유인 `budget_exceeded` 또는 `required_field_missing` |
 | `budget.tokenizer_exact` | 근사인지, 문자 단위 정확한지 |
 | `budget.tokenizer_scope` | 이 약속이 어디까지 성립하는지 |
 
@@ -558,7 +563,12 @@ compact 는 **값을 보존하지 않는다면 압축하지 않는다.**
 
 **고정 토크나이저**는 `parism/approx`(근사)와 `byte`(문자 단위 정확) 둘이다. ID·버전·적용 범위를 결과에 노출한다. 이 약속은 parism JSON payload 에만 성립하며 **MCP transport·클라이언트·모델 내부 토큰까지 보장하지 않는다.** 미지원 토크나이저는 조용히 대체하지 않고 `tokenizer_unsupported` 로 거절한다 — 추정을 정확한 예산으로 포장하지 않는다.
 
-`fetch_result(result_id, cursor, budget)` 는 저장된 같은 결과의 다음 페이지를 **재실행 없이** 돌려준다. cursor 는 진행 규칙(스냅샷 identity·투영·정책·스키마)과 위치를 함께 묶으므로 클라이언트가 임의 오프셋을 조립할 수 없다. 이미 만료·퇴출된 id 는 그 사실과 함께 거절하고 자동 재실행하지 않는다. 근거 조회에도 같은 예산·마스킹 정책이 적용된다.
+`query_result({ result_id, cursor, options: { budget } })`와 전체 도구의 `fetch_result({ result_id, cursor, budget })`는 저장된 행을 재실행 없이 읽는다. 각 커서는 서버가 발급한 결과 식별자, 내용, 조회 조건, 스키마와 위치에 묶인다. 최초 실행의 마스킹과 행 순서가 유지된다.
+
+- 이어 읽기용 행과 전체 결과는 `results.ttl_ms`, `results.max_entries`, 바이트 한도와 최근 사용 순서를 공유한다. 커서만 발급된 경우에는 전체 결과 재질의와 근거 조회가 `not_retained`를 반환한다. 페이지를 보관하지 못하면 커서를 발급하지 않고 `omission`에 사유를 남긴다.
+- `offset`은 첫 행을 0으로 센 절대 위치다. 다음 위치는 `offset + returned`이고 `rows_left`는 `total - offset - returned`다. `continuation`과 `value.continuation`은 같은 값을 가지며 마지막 페이지에서는 모두 생략한다.
+- 다음 행과 응답 필드를 예산에 담지 못하면 `budget_too_small`을 반환한다. `max_tokens`를 늘려 같은 커서로 다시 요청할 수 있다. 최초 실행의 최소 예산은 이어 읽기에 적용하지 않는다.
+- 잘못된 커서나 범위 밖의 위치는 `cursor_invalid`, 다른 결과 또는 조회 조건에 속한 커서는 `cursor_mismatch`다. 마지막 응답의 식별자와 커서를 한 쌍으로 사용한다. `expired`와 `evicted`인 결과는 더 읽을 수 없다.
 
 적용 순서는 고정이다.
 

@@ -45,6 +45,23 @@ function stripBanner(text: string): string {
   return text.slice(afterFirstLine + 1).replace(/^\n/, "");
 }
 
+describe("fetch_result", () => {
+  it("작은 예산은 도구 오류로 알리고 다음 페이지의 두 커서는 일치한다", async () => {
+    const run = await call("run", {
+      cmd: "ls", args: ["-l", "src/engine"], format: "json-no-raw", budget: { max_tokens: 1500 },
+    });
+    const { result_id, cursor } = JSON.parse(stripBanner(run.text)).continuation;
+    const read = (max_tokens: number) => call("fetch_result", { result_id, cursor, budget: { max_tokens } });
+    const tiny = await read(100);
+    expect(tiny.isError).toBe(true);
+    expect(JSON.parse(tiny.text).reason).toBe("budget_too_small");
+    const next = JSON.parse((await read(1100)).text);
+    expect(next.returned).toBeGreaterThan(0);
+    expect(next.continuation).toBeDefined();
+    expect(next.value.continuation).toEqual(next.continuation);
+  });
+});
+
 describe("run 도구 투영 인자", () => {
   it("select, where, sort_by, limit을 받는다", async () => {
     const result = await call("run", {

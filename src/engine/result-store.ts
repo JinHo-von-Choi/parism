@@ -11,6 +11,7 @@
 
 import type { FieldEvidence, Review } from "./evidence.js";
 import type { Fingerprint } from "./compare/fingerprint.js";
+import type { CursorBinding } from "./budget/index.js";
 
 /** 저장 한도와 TTL. 값은 시작점이며 실측 뒤 조정한다(계획서 6장). */
 export interface ResultStoreLimits {
@@ -61,16 +62,34 @@ export interface StoredResult {
 /** 조회 실패 사유 */
 export type StoreMissReason = "unknown_id" | "expired" | "evicted" | "not_retained";
 
-export type StoreLookup =
-  | { found: true;  result: StoredResult; age_ms: number }
+export type StoreLookup<T = StoredResult> =
+  | { found: true;  result: T; age_ms: number }
   | { found: false; reason: StoreMissReason; message: string };
+
+export interface StoredPage {
+  binding: CursorBinding;
+  rows: unknown[];
+}
+
+/** 전체 결과를 보관하지 않아도 커서로 읽을 행만 남길 수 있다. */
+interface StoreEntry {
+  resultId: string;
+  createdAt: number;
+  bytes: number;
+  full?: StoredResult;
+  page?: StoredPage;
+}
+
+function containsRows(value: unknown, rows: unknown[]): boolean {
+  return value === rows || (value !== null && typeof value === "object" && Object.values(value).includes(rows));
+}
 
 /**
  * TTL과 LRU를 함께 쓰는 인메모리 결과 저장소.
  * 보관하지 못했을 때도 그 사실을 알려야 continuation 을 약속하지 않는다.
  */
 export class ResultStore {
-  private readonly entries  = new Map<string, StoredResult>();
+  private readonly entries  = new Map<string, StoreEntry>();
   private totalBytes        = 0;
   /** 만료와 퇴출이 일어난 결과의 최근 사유. 같은 id 를 다시 물어도 자동으로 재실행하지 않는다. */
   private readonly misses   = new Map<string, { reason: StoreMissReason; at: number }>();
@@ -95,37 +114,79 @@ export class ResultStore {
    */
   put(result: StoredResult): { retained: boolean; reason?: string } {
     this.evictExpired();
-    this.drop(result.resultId);
+    const { resultId, createdAt, bytes } = result;
+    return this.store({ resultId, createdAt, bytes, full: result });
+  }
 
-    if (result.bytes > this.limits.maxBytesPerResult) {
-      this.misses.set(result.resultId, { reason: "evicted", at: Date.now() });
-      return { retained: false, reason: `result is ${result.bytes} bytes, over the ${this.limits.maxBytesPerResult} byte per-result limit` };
+  /** 이어 읽기용 행을 같은 항목에 붙인다. 만료되거나 퇴출된 결과는 복원하지 않는다. */
+  putPage(page: StoredPage): { retained: boolean; reason?: string } {
+    const id = page.binding.result_id;
+    this.evictExpired();
+    const miss = this.misses.get(id);
+    if (miss && miss.reason !== "not_retained") return { retained: false, reason: miss.reason };
+    const entry = this.entries.get(id);
+    const full = entry?.full;
+    let bytes = (full?.bytes ?? 0) + Buffer.byteLength(JSON.stringify(page.binding));
+    const shared = full && (containsRows(full.parsed, page.rows) || containsRows(full.source, page.rows));
+    if (!shared) {
+      bytes += Buffer.byteLength(JSON.stringify(page.rows));
     }
+    return this.store({ resultId: id, createdAt: entry?.createdAt ?? Date.now(), bytes, full, page });
+  }
+
+  private store(entry: StoreEntry): { retained: boolean; reason?: string } {
+    const { bytes, resultId } = entry;
+    const limit = Math.min(this.limits.maxBytesPerResult, this.limits.maxBytesTotal);
+    if (bytes > limit) {
+      /** 페이지 추가만 실패하면 원래 결과를 유지한다. 전체 교체라면 이전 값은 만료시킨다. */
+      if (!entry.page || !this.entries.has(resultId)) this.markOversized(resultId);
+      return { retained: false, reason: `result is ${bytes} bytes, over the ${limit} byte limit` };
+    }
+    this.drop(resultId);
     while (
-      (this.entries.size >= this.limits.maxEntries || this.totalBytes + result.bytes > this.limits.maxBytesTotal)
+      (this.entries.size >= this.limits.maxEntries || this.totalBytes + bytes > this.limits.maxBytesTotal)
       && this.entries.size > 0
     ) {
       this.dropOldest();
     }
-    if (this.entries.size >= this.limits.maxEntries || this.totalBytes + result.bytes > this.limits.maxBytesTotal) {
-      this.misses.set(result.resultId, { reason: "evicted", at: Date.now() });
+    if (this.entries.size >= this.limits.maxEntries) {
+      this.markOversized(resultId);
       return { retained: false, reason: "result store is full" };
     }
 
-    this.entries.set(result.resultId, result);
-    this.totalBytes += result.bytes;
-    this.misses.delete(result.resultId);
+    this.entries.set(resultId, entry);
+    this.totalBytes += bytes;
+    this.misses.delete(resultId);
     return { retained: true };
   }
 
   /** 결과 하나를 찾는다. 없으면 왜 없었는지(만료·퇴출·미보관)를 함께 알린다. */
   get(resultId: string): StoreLookup {
+    const lookup = this.lookup(resultId);
+    if (!lookup.found) return lookup;
+    if (!lookup.result.full) {
+      return { found: false, reason: "not_retained", message: "Only the continuation is available for this result" };
+    }
+    this.touch(resultId);
+    return { found: true, result: lookup.result.full, age_ms: lookup.age_ms };
+  }
+
+  getPage(resultId: string): StoreLookup<StoredPage | undefined> {
+    const lookup = this.peekPage(resultId);
+    if (lookup.found && lookup.result) this.touch(resultId);
+    return lookup;
+  }
+
+  /** 커서와 예산을 확인하는 동안에는 사용 순서를 바꾸지 않는다. */
+  peekPage(resultId: string): StoreLookup<StoredPage | undefined> {
+    const lookup = this.lookup(resultId);
+    return lookup.found ? { found: true, result: lookup.result.page, age_ms: lookup.age_ms } : lookup;
+  }
+
+  private lookup(resultId: string): StoreLookup<StoreEntry> {
     const found = this.entries.get(resultId);
     if (found) {
       const age = Date.now() - found.createdAt;
-      /** 최근에 쓴 결과의 순서를 뒤로 옮겨 LRU 를 지킨다 */
-      this.entries.delete(resultId);
-      this.entries.set(resultId, found);
       if (age > this.limits.ttlMs) {
         this.drop(resultId);
         this.misses.set(resultId, { reason: "expired", at: Date.now() });

@@ -12,11 +12,13 @@
  * 작성일: 2026-10-05
  */
 
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, beforeAll, afterAll } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { ParismEngine } from "../../src/facade/engine.js";
+import { applyRunBudget } from "../../src/facade/run-budget.js";
+import { ResultStore, DEFAULT_RESULT_STORE_LIMITS } from "../../src/engine/result-store.js";
 import { DEFAULT_CONFIG } from "../../src/config/loader.js";
 import { createRegistry } from "../../src/parsers/index.js";
 import { countTokens, countJsonTokens, tokenizerInfo, TOKENIZER_VERSION } from "../../src/engine/budget/tokenizer.js";
@@ -142,6 +144,18 @@ describe("예산 적용", () => {
     expect(large.out.report.budget_met).toBe(true);
   });
 
+  it("남은 행이 10개에서 9개로 줄어들 때 더 작은 4행 응답을 선택한다", () => {
+    const entries = Array.from({ length: 13 }, (_, i) => i === 3 ? {} : { label: "x".repeat(300) });
+    const measure = (value: unknown, surface: Record<string, unknown>) =>
+      Buffer.byteLength(JSON.stringify({ value, ...surface }));
+    const run = (max_tokens: number) => applyBudget({
+      ...base, identityFields: [], value: { entries }, measure, budget: { max_tokens, tokenizer: "byte" },
+    });
+    const four = run(1900);
+    expect(four.continuation?.rows_left).toBe(9);
+    expect(run(four.report.measured_tokens).continuation?.rows_left).toBe(9);
+  });
+
   it("필요한 필드가 없으면 명시적으로 밝힌다", () => {
     const out = applyBudget({
       ...base, value: { entries: rows(3) },
@@ -232,6 +246,9 @@ describe("예산 적용", () => {
       budget: { max_tokens: 1200, overflow: "error" }, measure: (v) => countJsonTokens(v),
     });
     const budget_ = out.omissions.find(o => o.stage === "budget");
+    expect(out.error).toBe("budget_exceeded");
+    expect(out.value).toBeNull();
+    expect(budget_?.rows_returned).toBe(0);
     expect(budget_?.reason).toMatch(/overflow=error/);
     expect(budget_?.next_cursor).toBeNull();
   });
@@ -296,6 +313,180 @@ describe("값 치환", () => {
   it("행 배열이 없으면 null 을 준다", () => {
     expect(findRowArray({ a: 1 })).toBeNull();
     expect(findRowArray(rows(2))?.rows).toHaveLength(2);
+  });
+});
+
+describe("저장한 행 이어 읽기", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "parism-rows-"));
+  const names = Array.from({ length: 200 }, (_, i) => `item-${String(i).padStart(3, "0")}.txt`);
+  beforeAll(() => { for (const name of names) writeFileSync(path.join(dir, name), "x"); });
+  afterAll(() => rmSync(dir, { recursive: true, force: true }));
+
+  it("보관 크기를 초과하면 응답 어디에도 사용할 수 없는 커서가 없다", async () => {
+    const results = new ResultStore({ ...DEFAULT_RESULT_STORE_LIMITS, maxBytesPerResult: 100 });
+    const envelope = await engineWith(500, dir).run("echo", { cwd: dir, args: ["x"] });
+    envelope.stdout.parsed = { entries: rows(200) };
+    const out = applyRunBudget(envelope, { max_tokens: 1800 }, {
+      cmd: "echo", args: [], cwd: dir, maskRanges: [], projection: undefined, projectionOmitted: 0, resultId: "too_big",
+    }, { registry: createRegistry(), results });
+    expect(results.size).toBe(0);
+    expect(out.continuation).toBeUndefined();
+    expect(out.stdout.parsed).not.toHaveProperty("continuation");
+    const shown = findRowArray(out.stdout.parsed)!.rows;
+    expect(shown.length).toBeGreaterThan(0);
+    expect(out.omission?.[0]?.rows_returned).toBe(shown.length);
+    expect(out.omission).toContainEqual(expect.objectContaining({ next_cursor: null, reason: expect.stringContaining("limit") }));
+    const withCursor = applyRunBudget(envelope, { max_tokens: 1800 }, {
+      cmd: "echo", args: [], cwd: dir, maskRanges: [], projection: undefined, projectionOmitted: 0, resultId: "fits",
+    }, { registry: createRegistry(), results: new ResultStore() });
+    expect(shown.length).toBeGreaterThan(findRowArray(withCursor.stdout.parsed)!.rows.length);
+  });
+
+  it("원문이 예산을 초과하면 원문을 빼고 행과 커서를 다시 계산한다", async () => {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.guard.allowed_paths = [dir];
+    const engine = new ParismEngine(config, createRegistry());
+    const first = await engine.run("ls", {
+      args: ["-l"], cwd: dir, include_raw: true, budget: { max_tokens: 2000 },
+    });
+    expect(first).toMatchObject({ ok: true, stdout: { raw: "" }, budget: { budget_met: true } });
+    expect(first.omission).toContainEqual(expect.objectContaining({ stage: "budget", reason: expect.stringContaining("Raw output") }));
+    expect(first.budget?.measured_tokens).toBe(countJsonTokens(JSON.stringify(first)));
+    expect(first.budget!.measured_tokens).toBeLessThanOrEqual(2000);
+    const count = findRowArray(first.stdout.parsed)!.rows.length;
+    expect(count).toBeGreaterThan(0);
+    const { result_id, cursor } = first.continuation!;
+    expect(engine.fetchResult(result_id, cursor)).toMatchObject({ ok: true, offset: count, returned: names.length - count });
+  });
+
+  it("첫 행도 담을 수 없으면 빈 페이지와 쓸 수 없는 커서를 발급하지 않는다", async () => {
+    const results = new ResultStore();
+    const envelope = await engineWith(500, dir).run("echo", { cwd: dir, args: ["x"] });
+    envelope.stdout.parsed = { entries: [{ text: "x".repeat(10_000) }] };
+    const out = applyRunBudget(envelope, { max_tokens: 1500 }, {
+      cmd: "echo", args: [], cwd: dir, maskRanges: [], projection: undefined, projectionOmitted: 0, resultId: "oversize",
+    }, { registry: createRegistry(), results });
+    expect(out).toMatchObject({
+      ok: false, failure: { reason: "budget_exceeded" }, stdout: { raw: "", parsed: null },
+      budget: { budget_met: false, error: "budget_exceeded" },
+    });
+    expect(out.continuation).toBeUndefined();
+    expect(out.omission?.[0]?.next_cursor).toBeNull();
+    expect(results.size).toBe(0);
+  });
+
+  it("예산 초과와 실행 실패 또는 파싱 오류를 함께 알린다", async () => {
+    const envelope = await engineWith(500, dir).run("echo", { cwd: dir, args: ["x"] });
+    envelope.stdout.raw = "x".repeat(10_000);
+    for (const failure of [
+      { kind: "exec", reason: "non_zero_exit", message: "Command failed" },
+      { kind: "parse", reason: "parser_exception", message: "Bad input" },
+    ] as const) {
+      const ok = failure.kind !== "exec";
+      const out = applyRunBudget({ ...envelope, ok, exitCode: ok ? 0 : 1, failure }, { max_tokens: 1400, overflow: "error" }, {
+        cmd: "echo", args: [], cwd: dir, maskRanges: [], projection: undefined, projectionOmitted: 0, resultId: "error",
+      }, { registry: createRegistry(), results: new ResultStore() });
+      expect(out).toMatchObject({
+        ok: false, failure, exitCode: ok ? 0 : 1, stdout: { raw: "", parsed: null },
+        budget: { budget_met: false, error: "budget_exceeded" },
+      });
+    }
+  });
+
+  it("where와 limit에서 제거한 행은 예산 때문에 빠진 행과 구분한다", async () => {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.guard.allowed_paths = [dir];
+    const engine = new ParismEngine(config, createRegistry());
+    const first = await engine.run("ls", {
+      args: ["-l"], cwd: dir, where: [{ field: "name", op: "prefix", value: "item-0" }],
+      limit: 80, budget: { max_tokens: 2000 },
+    });
+    expect(first.omission).toContainEqual(expect.objectContaining({ stage: "projection", rows_omitted: 120 }));
+    expect(first.omission).toContainEqual(expect.objectContaining({ stage: "budget", rows_total: 80 }));
+    expect(first.continuation?.total).toBe(80);
+  });
+
+  it("overflow=error면 원문과 파싱 결과를 모두 비우고 예산 오류를 알린다", async () => {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.guard.allowed_paths = [dir];
+    const engine = new ParismEngine(config, createRegistry());
+    const first = await engine.run("ls", {
+      args: ["-l"], cwd: dir, include_raw: true, contract_version: "next", retain: true,
+      budget: { max_tokens: 1800, overflow: "error" },
+    });
+    expect(first).toMatchObject({
+      ok: false, failure: { reason: "budget_exceeded" }, stdout: { raw: "", parsed: null },
+      budget: { budget_met: false }, omission: [{ rows_returned: 0, rows_omitted: names.length }],
+    });
+    expect(first.continuation).toBeUndefined();
+    expect(first.budget?.measured_tokens).toBe(countJsonTokens(JSON.stringify(first)));
+    expect(first.review?.retained).toBe(true);
+    expect(first.result_id).toBe(first.review?.result_id);
+    expect(engine.queryResult(first.result_id!, { limit: 1 }).ok).toBe(true);
+  });
+
+  it("빈 결과와 마지막 한 행에 커서를 붙이지 않는다", async () => {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.guard.allowed_paths = [dir];
+    const engine = new ParismEngine(config, createRegistry());
+    for (const limit of [0, 1]) {
+      const first = await engine.run("ls", { args: ["-l"], cwd: dir, limit, budget: { max_tokens: 2200 } });
+      expect(findRowArray(first.stdout.parsed)?.rows).toHaveLength(limit);
+      expect(first.continuation).toBeUndefined();
+      expect(first.stdout.parsed).not.toHaveProperty("continuation");
+    }
+  });
+
+  async function start() {
+    const config = structuredClone(DEFAULT_CONFIG);
+    config.guard.allowed_paths = [dir];
+    config.guard.secrets = { ...config.guard.secrets!, output_redaction_enabled: true, output_patterns: ["item-"] };
+    const engine = new ParismEngine(config, createRegistry());
+    const first = await engine.run("ls", {
+      args: ["-l"], cwd: dir, format: "json-no-raw", sort_by: { field: "name", order: "desc" },
+      budget: { max_tokens: 2200 },
+    });
+    expect(first.continuation?.total).toBe(names.length);
+    return { engine, first, token: first.continuation! };
+  }
+
+  it("예산을 바꾸며 끝까지 읽어도 가려진 행의 순서와 개수가 보존된다", async () => {
+    const { engine, first, token } = await start();
+    const entries = (value: unknown) => (value as { entries: { name: string }[] }).entries.map(row => row.name);
+    const seen = entries(first.stdout.parsed);
+    expect(seen.length).toBeGreaterThan(0);
+    expect(engine.queryResult(token.result_id, {}).ok).toBe(false);
+    let cursor = token.cursor;
+    for (let i = 0; i < names.length; i++) {
+      const budget = i % 2 ? { max_tokens: 3400, tokenizer: "byte" as const } : { max_tokens: 1400, tokenizer: "parism/approx" as const };
+      const page = engine.fetchResult(token.result_id, cursor, budget);
+      if (!page.ok) throw new Error(page.message);
+      expect(page.offset).toBe(seen.length);
+      expect(page.returned).toBeGreaterThan(0);
+      expect(countJsonTokens(page, budget.tokenizer)).toBeLessThanOrEqual(budget.max_tokens);
+      const nested = (page.value as { continuation?: typeof token }).continuation;
+      expect(nested).toEqual(page.continuation);
+      seen.push(...entries(page.value));
+      if (!page.continuation) break;
+      expect(page.continuation.rows_left).toBe(names.length - seen.length);
+      expect(decodeCursor(page.continuation.cursor)?.offset).toBe(seen.length);
+      cursor = i % 2 ? nested!.cursor : page.continuation.cursor;
+    }
+    expect(seen).toEqual(names.map(n => n.replace("item-", "[REDACTED]")).reverse());
+  });
+
+  it("다른 결과와 잘못된 위치나 조건으로는 읽지 않는다", async () => {
+    const { engine, token } = await start();
+    const { binding, offset } = decodeCursor(token.cursor)!;
+    expect(engine.fetchResult("r_other", token.cursor)).toMatchObject({ reason: "cursor_mismatch" });
+    for (const pos of [-1, 1.5, names.length, names.length + 1]) {
+      expect(engine.fetchResult(token.result_id, makeCursor(binding, pos))).toMatchObject({ reason: "cursor_invalid" });
+    }
+    for (const field of ["schema_version", "policy", "content_hash"]) {
+      const changed = makeCursor({ ...binding, [field]: "different" }, offset);
+      expect(engine.fetchResult(token.result_id, changed)).toMatchObject({ reason: "cursor_mismatch" });
+    }
+    expect(engine.fetchResult(token.result_id, token.cursor + "!")).toMatchObject({ reason: "cursor_invalid" });
   });
 });
 

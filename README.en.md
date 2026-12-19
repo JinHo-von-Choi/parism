@@ -95,7 +95,23 @@ Assignments before a command (`CI=1 npm test`, `env CFLAGS=-O0 make`) accept onl
 
 ### Large results
 
-With more than 100 rows and no `limit`, the first 50 rows come back with a `result_id`. Read the rest with `query_result({ result_id, where, select, limit })`. Results are kept for 300 seconds.
+By default, results with more than 100 rows return the first 50 rows and a `result_id` when you omit `limit`, `aggregate` and `budget`. Read the rest with `query_result({ result_id, where, select, limit })`.
+
+For a budgeted response, pass the `result_id` and `cursor` from the same `continuation` object. Stop when the response has no `continuation`.
+
+```js
+query_result({ result_id, cursor, options: { budget: { max_tokens: 3000 } } })
+```
+
+Pages and full results share the session's retention limits (300 seconds and 16 entries by default). To change filters or inspect evidence later, set `contract_version: "next"` and `retain: true` in the original run's `options` and check `review.retained`.
+
+- On `budget_too_small`, increase `max_tokens` and retry the same cursor.
+- In page mode, if raw output leaves no room for the first row, Parism drops the raw output and recalculates the page. Check `omission` for details.
+- If `budget.error` is `budget_exceeded`, the command ran and its output was withheld. This happens when the first row cannot fit or when `overflow: "error"` requires the entire result to fit. Use a retained `result_id` with `query_result` to read a smaller selection.
+- On `cursor_invalid` or `cursor_mismatch`, check the last result ID and cursor pair.
+- On `expired` or `evicted`, stop paging. The command never runs again automatically. If a storage limit prevented a continuation, check `omission` and narrow the query.
+
+Raw line paging with `options.page` runs the command. Later pages can reuse cached output only when the command, working directory, environment assignments, pipeline and other execution options match.
 
 A response over `mcp.max_response_bytes` (default 40,000) has `stdout.raw` cut at a line boundary, with a pointer to `options.page` for the rest. The bound applies to the **serialized response as a whole**, because the wire response carries the same content in both `content` and `structuredContent`. When it is over, `structuredContent` is dropped and the text is kept; when the text alone is over, the reply is a parseable `response_too_large` error envelope. The bound applies to `run`, `task`, `query_result` and the full-surface result reads.
 

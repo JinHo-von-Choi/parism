@@ -36,7 +36,6 @@ import type { CompareOptions, CompareResult }                   from "../engine/
 import { buildGuardErrorEnvelope, buildRejectedEnvelope, concurrencyLimit,
          type ExplainResult, type FetchResult, type QueryResult, type RunOptions,
          type RunPagedOptions, type TaskStartResult }           from "./envelope.js";
-import type { PageStore }                                       from "./run-budget.js";
 import { runPipeline, resolveCommand, type RunControl, type RunDeps } from "./run-pipeline.js";
 import { compareStored, explainResult, fetchResult, queryResult } from "./results.js";
 import { runPaged }                                             from "./paged.js";
@@ -68,8 +67,6 @@ export class ParismEngine {
   private readonly stats:     OutcomeStats | null;
   /** 보관한 결과. 메모리에만 있고 디스크에 남지 않는다. */
   private readonly results:   ResultStore;
-  /** 예산 안에 잘라 낸 결과의 원본 행. 이어 읽기가 재실행 없이 되게 한다. */
-  private readonly pages:     PageStore = new Map();
   /** 장기 실행 태스크. 일반 실행 슬롯과 따로 센다. */
   private readonly tasks:     TaskManager;
   /** 준비될 때까지 기다린 뒤 계속 실행하는 서비스 */
@@ -117,7 +114,7 @@ export class ParismEngine {
   private get deps(): RunDeps {
     return {
       config: this.config, registry: this.registry, execSlots: this.execSlots, stats: this.stats,
-      results: this.results, pages: this.pages, receipts: this.receipts,
+      results: this.results, receipts: this.receipts,
       ...(this.receiptKey && { receiptKey: this.receiptKey }), statsLog: this.statsLog,
     };
   }
@@ -131,7 +128,7 @@ export class ParismEngine {
   queryResult(resultId: string, query: Record<string, unknown>): QueryResult {
     const result = queryResult(this.deps, resultId, query);
     this.statsLog?.record({ kind: "query", hit: result.ok });
-    return result;
+    return structuredClone(result);
   }
 
   /**
@@ -226,12 +223,12 @@ export class ParismEngine {
 
   /** 이미 보관된 두 결과의 의미 diff. 새 명령을 실행하지 않는다. */
   compare(baseId: string, currentId: string, options: CompareOptions & { strict?: boolean } = {}): CompareResult {
-    return compareStored(this.deps, baseId, currentId, options);
+    return structuredClone(compareStored(this.deps, baseId, currentId, options));
   }
 
   /** 보관된 결과의 값 하나가 원문 어디서 왔는지 돌려준다. 재실행하지 않는다. */
   explainResult(resultId: string, pointer: string): ExplainResult {
-    return explainResult(this.deps, resultId, pointer);
+    return structuredClone(explainResult(this.deps, resultId, pointer));
   }
 
   /** 현재 환경 정보. cmd를 주면 그 명령의 유효 정책, 파서 형식, 부작용 등급, 예시만 돌려준다. */
