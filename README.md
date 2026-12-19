@@ -95,7 +95,23 @@ Node.js 20 이상이 필요합니다.
 
 ### 큰 결과
 
-행이 100개를 넘고 `limit`이 없으면 앞 50행과 `result_id`를 돌려줍니다. 나머지는 `query_result({ result_id, where, select, limit })`로 읽습니다. 보관은 300초입니다.
+행이 100개를 넘고 `limit`, `aggregate`, `budget`을 지정하지 않으면 기본적으로 앞 50행과 `result_id`를 돌려줍니다. 나머지는 `query_result({ result_id, where, select, limit })`로 읽습니다.
+
+토큰 예산을 지정한 응답에 `continuation`이 있으면 그 안의 `result_id`와 `cursor`를 함께 넘깁니다. 다음 응답에 `continuation`이 없으면 끝입니다.
+
+```js
+query_result({ result_id, cursor, options: { budget: { max_tokens: 3000 } } })
+```
+
+커서로 읽을 행과 전체 결과는 같은 세션의 보관 한도(기본 300초, 16건)를 공유합니다. 전체 결과에 다른 조건을 걸거나 근거를 조회하려면 실행할 때 `options`에 `contract_version: "next"`와 `retain: true`를 지정하고 `review.retained`를 확인합니다.
+
+- `budget_too_small`이면 `max_tokens`를 늘려 같은 커서로 다시 읽습니다.
+- 기본 페이지 모드에서 원문 때문에 첫 행이 들어가지 않으면 원문을 빼고 다시 계산합니다. 생략한 내용은 `omission`에서 확인합니다.
+- `budget.error`가 `budget_exceeded`이면 명령은 이미 실행됐고 출력은 생략됐습니다. 첫 행조차 담지 못하거나 `overflow: "error"`로 전체 결과를 요청한 경우입니다. 보관된 `result_id`가 있으면 `query_result`로 필요한 행만 읽을 수 있습니다.
+- `cursor_invalid`나 `cursor_mismatch`이면 마지막으로 받은 식별자와 커서 쌍을 확인합니다.
+- `expired`나 `evicted`이면 이어 읽기가 끝납니다. 명령은 자동으로 재실행되지 않습니다. 보관 한도를 초과해 커서가 없으면 `omission`의 사유를 확인하고 조회 범위를 줄입니다.
+
+원문을 줄 단위로 읽는 `options.page`는 명령을 실행합니다. 첫 페이지 이후에는 명령과 작업 경로, 환경 변수 대입, 파이프 등 실행 조건이 같을 때만 캐시를 재사용합니다.
 
 응답이 `mcp.max_response_bytes`(기본 40,000)를 넘으면 `stdout.raw`를 줄 경계에서 자르고 `options.page`로 나머지를 읽게 안내합니다. 상한은 **직렬화한 응답 전체**에 걸립니다 — 전송 응답은 같은 내용을 `content`와 `structuredContent`에 함께 싣기 때문입니다. 넘으면 `structuredContent`를 빼고 텍스트만 남기며, 텍스트만으로도 넘으면 파싱 가능한 `response_too_large` 오류 봉투로 답합니다. 이 상한은 `run`, `task`, `query_result`, full 표면의 결과 조회 모두에 적용됩니다.
 

@@ -306,7 +306,7 @@ function coreQueryShape() {
     limit:        z.number().int().min(0).optional(),
     aggregate:    z.object({ group_by: z.array(z.string()).optional(), sum: z.array(z.string()).optional(), distinct: z.array(z.string()).optional() }).optional(),
     pointer:      z.string().optional().describe("JSON Pointer: where did this value come from"),
-    cursor:       z.string().optional().describe("continuation.cursor: next page"),
+    cursor:       z.string().optional().describe("Read the next page. On budget_too_small, retry this cursor with a larger options.budget.max_tokens."),
     compare_with: z.string().optional().describe("Another result_id: what changed"),
     options:      z.record(z.string(), z.unknown()).optional().describe("array, budget, keys, ignore_fields, strict"),
   };
@@ -518,7 +518,7 @@ function registerLegacyTools(server: McpServer, engine: ParismEngine, config: Pr
   });
 
   server.registerTool("fetch_result", {
-    description: "Next page of a budgeted result WITHOUT re-running. Use continuation.cursor from run.",
+    description: "Read the next page with continuation.cursor without re-running. On budget_too_small, retry the same cursor with a larger budget.max_tokens.",
     inputSchema: z.object({
       result_id: z.string().describe("Result id"),
       cursor:    z.string().describe("continuation.cursor"),

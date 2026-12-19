@@ -133,7 +133,7 @@ export type FetchResult =
   | {
       ok: false; reason:
         | "cursor_invalid" | "cursor_mismatch" | "unknown_id" | "not_retained" | "expired" | "evicted"
-        | "no_continuation" | "tokenizer_unsupported";
+        | "no_continuation" | "tokenizer_unsupported" | "budget_too_small";
       message: string;
     };
 
@@ -153,32 +153,6 @@ export const DEFAULT_MAX_CONCURRENCY = 4;
 export const DEFAULT_MAX_PAGE_SIZE = 1000;
 
 // ── 순수 함수 ──────────────────────────────────────────────────────────────
-
-/**
- * 예산 보고의 **크기만** 재는 자리표.
- *
- * 예산을 적용할 때 응답에 예산 보고가 붙는데, 그 보고는 **검색이 끝난 뒤에** 붙는다.
- * 그러면 소비자가 실제로 받는 응답이 재었던 것보다 커진다.
- *
- * 실측: `max_tokens: 1400` 요청 → 보고 기준 `measured_tokens: 1330`, `budget_met: true`
- * → **실제 전달 1,939 토큰. 상한의 138%다.** `budget_met: true` 는 소비자가 지불하는
- * 비용에 대해 참이 아니었고, SPECIFICATION 의 정의("최종 payload 를 실제로 센 수")와 어긋났다.
- *
- * 그래서 **검색 단계부터 보고 자리를 함께 센다.** 자기 참조 필드(`measured_tokens`)만
- * 자리표수로 두고 나머지 키는 실제와 같은 모양·길이를 준다. 자릿수 차이는 확인 단계에서 잡는다.
- */
-export function budgetReportPlaceholder(maxTokens: number, tokenizerId: string): Record<string, unknown> {
-  return {
-    requested: { max_tokens: maxTokens, tokenizer: tokenizerId },
-    /** 실제 값과 같은 자릿수가 되도록 4자리로 맞춘다 */
-    measured_tokens: 1000,
-    tokenizer_id: tokenizerId,
-    tokenizer_version: "1.0.0",
-    budget_met: true,
-    tokenizer_exact: false,
-    tokenizer_scope: "parism-json-payload-only",
-  };
-}
 
 /**
  * config에서 effective 리댁션 패턴을 결정한다.

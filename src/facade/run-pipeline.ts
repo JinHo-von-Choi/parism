@@ -50,7 +50,7 @@ import {
   buildGuardErrorEnvelope, buildRejectedEnvelope, projectionInput, resolveRedactPatterns, type RunOptions,
 } from "./envelope.js";
 import { attachReview }                                             from "./review.js";
-import { applyRunBudget, type PageStore }                           from "./run-budget.js";
+import { applyRunBudget }                                           from "./run-budget.js";
 
 /** 파이프라인이 쓰는 엔진 상태. ParismEngine이 가진 것을 그대로 넘긴다. */
 export interface RunDeps {
@@ -59,7 +59,6 @@ export interface RunDeps {
   execSlots:   Semaphore;
   stats:       OutcomeStats | null;
   results:     ResultStore;
-  pages:       PageStore;
   receipts:    ReceiptStore | null;
   receiptKey?: Buffer;
   statsLog:    StatsLog | null;
@@ -126,6 +125,7 @@ interface ParsedOutcome {
   final:         unknown;
   compactApplied: boolean;
   rawOmitted:    boolean;
+  projectionOmitted: number;
   representationFailure?: FailureInfo;
   enriched:      ResponseEnvelope;
   redactions:    number;
@@ -662,12 +662,15 @@ async function pipeStage(
 
 /** 투영: where, sort_by, limit, select. 실패하면 결과를 비우고 failure.kind=config로 알린다. */
 function projectStage(state: RunState, input: unknown, shape: { rowsKey?: string; rowFields?: readonly string[] } | undefined, maxItems: number): {
-  projected: unknown; rows?: unknown[]; summary?: ProjectionSummary; failure?: FailureInfo;
+  projected: unknown; rows?: unknown[]; summary?: ProjectionSummary; failure?: FailureInfo; omitted?: number;
 } {
   if (!state.projection?.ok || input == null) return { projected: input };
   const p = applyProjection(input, state.projection.options, shape ?? (state.devloopRows ? { rowsKey: state.devloopRows } : undefined), maxItems);
   if (!p.ok) return { projected: null, failure: { kind: "config", reason: p.reason, message: p.message } };
-  return { projected: p.parsed, rows: p.rows, ...(Array.isArray(p.parsed) && { summary: p.summary }) };
+  /** 파이프의 필터링과 집계로 합쳐진 행은 투영에서 누락된 행으로 세지 않는다. */
+  const { total, matched, groups, shown } = p.summary;
+  const omitted = (total - matched) + ((groups ?? matched) - shown);
+  return { projected: p.parsed, rows: p.rows, omitted, ...(Array.isArray(p.parsed) && { summary: p.summary }) };
 }
 
 /**
@@ -738,6 +741,7 @@ async function stageParseAndProject(deps: RunDeps, state: RunState): Promise<Par
     parsed, ...(parseError && { parseError }), native: out.native, ...(norm.originTable && { originTable: norm.originTable }),
     rawEvidence: out.rawEvidence, ...(out.evidenceReason && { evidenceReason: out.evidenceReason }),
     maxItems, final: repr.final, compactApplied: repr.compactApplied, rawOmitted: repr.rawOmitted,
+    projectionOmitted: proj.omitted ?? 0,
     ...(repr.representationFailure && { representationFailure: repr.representationFailure }),
     enriched, redactions: norm.redactions,
     ...(auto && { autoRetain: auto }),
@@ -918,18 +922,16 @@ async function stageReceiptAndBudget(deps: RunDeps, state: RunState, outcome: Pa
 
   /** 예산은 리댁션과 재검토가 끝난 뒤 최종 크기로 확인한다. 사용자에게 나가는 payload에 대한 약속이어야 한다. */
   if (state.opts.budget) {
-    const budgeted = applyRunBudget(enriched, state.opts.budget, {
+    enriched = applyRunBudget(enriched, state.opts.budget, {
       cmd: state.cmd, args: state.args, cwd: state.cwd, maskRanges: reviewed.maskRanges,
-      parsed: outcome.parsed, projection: state.projection, native: outcome.native,
+      projection: state.projection, projectionOmitted: outcome.projectionOmitted,
       /** 기본 계약에는 review 식별자가 없다. 이어 읽기 cursor를 내려면 fetch_result가 찾을 식별자로 보관해야 한다. */
       resultId: (state.wantReview ? enriched.review?.result_id : undefined) ?? mintResultId(),
-    }, { registry: deps.registry, pages: deps.pages });
-    const { shrunkParsed, ...surface } = budgeted;
-    enriched = { ...enriched, ...surface, stdout: { ...enriched.stdout, parsed: shrunkParsed } };
+    }, deps);
   }
 
   recordStats(deps, state, outcome, enriched);
-  return enriched;
+  return enriched.result_id || enriched.continuation ? structuredClone(enriched) : enriched;
 }
 
 function recordStats(deps: RunDeps, state: RunState, outcome: ParsedOutcome, enriched: ResponseEnvelope): void {

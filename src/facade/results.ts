@@ -15,19 +15,17 @@ import type { ParserRegistry }                                                  
 import { devloopRowsKey }                                                            from "../parsers/devloop/index.js";
 import { applyProjection, hasProjection, parseProjection }                           from "../engine/projection.js";
 import { countJsonTokens }                                                           from "../engine/budget/tokenizer.js";
-import { applyBudget, decodeCursor, makeCursor, validateTokenizer, findRowArray, replaceRows } from "../engine/budget/index.js";
+import { continuationAt, decodeCursor, fittingRowCount, validateTokenizer }                 from "../engine/budget/index.js";
 import { compareResults, type CompareOptions, type CompareResult, type CompareSide } from "../engine/compare/index.js";
 import { resolvePointer, type ResultStore, type StoredResult }                       from "../engine/result-store.js";
 import type { FieldEvidence }                                                        from "../engine/evidence.js";
 import { sliceByBytes }                                                              from "../engine/review.js";
 import type { ExplainResult, FetchResult, QueryResult }                              from "./envelope.js";
-import type { PageStore }                                                            from "./run-budget.js";
 
 export interface ResultDeps {
   config:   PrismConfig;
   registry: ParserRegistry;
   results:  ResultStore;
-  pages:    PageStore;
 }
 
 /**
@@ -83,48 +81,55 @@ export function fetchResult(
   if (decoded.binding.result_id !== resultId) {
     return { ok: false, reason: "cursor_mismatch", message: "cursor belongs to a different result" };
   }
-  const page = deps.pages.get(resultId);
+  const lookup = deps.results.peekPage(resultId);
+  if (!lookup.found) return { ok: false, reason: lookup.reason, message: lookup.message };
+  const page = lookup.result;
   if (!page) {
-    const lookup = deps.results.get(resultId);
-    if (!lookup.found) {
-      /**
-       * 사유를 그대로 돌려준다. '처음부터 보관하지 않았다'(not_retained)와
-       * '이 세션이 모르는 id'(unknown_id)는 원인이 다르다 — 둘을 합치면 무엇을 해야 하는지 알 수 없다.
-       */
-      return { ok: false, reason: lookup.reason, message: lookup.message };
-    }
     return { ok: false, reason: "no_continuation", message: "this result was returned in one page; there is nothing to continue" };
   }
-
-  const rows = page.rows;
+  const { binding, rows } = page;
+  if (decoded.binding.content_hash !== binding.content_hash || decoded.binding.schema_version !== binding.schema_version ||
+      decoded.binding.policy !== binding.policy) {
+    return { ok: false, reason: "cursor_mismatch", message: "cursor does not match the saved result or query" };
+  }
   const start = decoded.offset;
-  const head = budget ? validateTokenizer(budget.tokenizer) : { ok: true as const, id: "parism/approx" as const };
-  if (!head.ok) return { ok: false, reason: "tokenizer_unsupported", message: head.message };
-
-  let   taken  = rows.length - start;
-  let   value: unknown = replaceRows({ entries: rows.slice(start) }, "entries", rows.slice(start));
-  if (budget) {
-    const outcome = applyBudget({
-      value, budget: { ...budget, tokenizer: head.id }, identityFields: [],
-      resultId, binding: page.binding, captureTruncated: false, silentEmpty: false,
-      parseFailed: false, privacyApplied: false, projectionOmitted: 0,
-      measure: (candidate, surface) => countJsonTokens(
-        { result_id: resultId, offset: start, total: rows.length, ...surface, value: candidate },
-        head.id,
-      ),
-    });
-    value  = outcome.value;
-    taken  = findRowArray(value)?.rows.length ?? taken;
+  if (start >= rows.length) {
+    return { ok: false, reason: "cursor_invalid", message: "cursor is outside the stored rows" };
   }
 
-  const nextOffset = start + taken;
-  const hasMore    = nextOffset < rows.length;
-  return {
-    ok: true, result_id: resultId, offset: start, returned: taken,
-    total: rows.length,
-    value,
-    ...(hasMore && { continuation: { result_id: resultId, cursor: makeCursor(page.binding, nextOffset), rows_left: rows.length - nextOffset, total: rows.length } }),
+  const buildPage = (returned: number): Extract<FetchResult, { ok: true }> => {
+    const next = start + returned;
+    const continuation = continuationAt(binding, next, rows.length);
+    const progress = continuation ? { continuation } : {};
+    return {
+      ok: true, result_id: resultId, offset: start, returned, total: rows.length,
+      value: { entries: rows.slice(start, next), ...progress },
+      ...progress,
+    };
   };
+  const remaining = rows.length - start;
+  const deliver = (count: number) => {
+    const result = structuredClone(buildPage(count));
+    deps.results.touch(resultId);
+    return result;
+  };
+  if (!budget) return deliver(remaining);
+  const tokenizer = validateTokenizer(budget.tokenizer);
+  if (!tokenizer.ok) return { ok: false, reason: "tokenizer_unsupported", message: tokenizer.message };
+  /** 행 자체의 비용만으로도 예산을 넘으면 그 뒤는 읽지 않는다. 구분자와 커서는 후보 응답에서 센다. */
+  let upper = 0;
+  let cost = 0;
+  while (upper < remaining) {
+    cost += countJsonTokens(rows[start + upper], tokenizer.id);
+    if (cost > budget.max_tokens) break;
+    upper++;
+  }
+  const count = fittingRowCount(upper, n =>
+    countJsonTokens(buildPage(n), tokenizer.id) <= budget.max_tokens, remaining);
+  if (count === 0) {
+    return { ok: false, reason: "budget_too_small", message: "Increase max_tokens and retry with the same cursor to read the next row" };
+  }
+  return deliver(count);
 }
 
 /**

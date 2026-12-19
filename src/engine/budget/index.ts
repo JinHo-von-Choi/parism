@@ -10,6 +10,7 @@
  * 작성일: 2026-10-05
  */
 
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { isSupportedTokenizer, tokenizerInfo, type TokenizerId } from "./tokenizer.js";
 import type { Completeness } from "../evidence.js";
 
@@ -30,6 +31,8 @@ export interface BudgetRequest {
 
 export interface BudgetReport {
   requested:       { max_tokens: number; tokenizer: string };
+  /** 명령 실패와 동시에 발생해도 예산 오류를 별도로 확인할 수 있다. */
+  error?:          "budget_exceeded" | "required_field_missing";
   measured_tokens: number;
   tokenizer_id:    string;
   tokenizer_version: string;
@@ -67,6 +70,9 @@ export interface BudgetOutcome {
   report:    BudgetReport;
   omissions: Omission[];
   continuation?: Continuation;
+  /** 이어 읽기에도 첫 페이지와 같은 필드 선택을 적용한다. */
+  continuationRows?: unknown[];
+  error?: BudgetReport["error"];
 }
 
 /** 진행 규칙은 약속한 결과에 붙어 다닌다. 클라이언트가 임의로 조립한 규칙은 믿지 않는다. */
@@ -84,14 +90,23 @@ export interface PageCursor {
   offset:  number;
 }
 
-function encodeCursor(cursor: PageCursor): string {
-  return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
+/** 결과와 커서는 현재 서버 프로세스에서만 유효하다. */
+const cursorKey = randomBytes(32);
+
+function signCursor(payload: string): string {
+  /** 위치에 따라 서명의 토큰 수가 바뀌지 않도록 영숫자만 쓴다. */
+  return createHmac("sha256", cursorKey).update(payload).digest("hex");
 }
 
 export function decodeCursor(raw: string): PageCursor | null {
   try {
-    const parsed = JSON.parse(Buffer.from(raw, "base64url").toString("utf8")) as PageCursor;
-    if (typeof parsed?.offset !== "number" || !parsed.binding?.result_id) return null;
+    const [payload, signature, extra] = raw.split(".");
+    if (!payload || !signature || extra !== undefined) return null;
+    const expected = Buffer.from(signCursor(payload));
+    const actual = Buffer.from(signature);
+    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return null;
+    const parsed = JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as PageCursor;
+    if (!Number.isSafeInteger(parsed.offset) || parsed.offset < 0 || !parsed.binding?.result_id) return null;
     return parsed;
   } catch {
     return null;
@@ -99,7 +114,37 @@ export function decodeCursor(raw: string): PageCursor | null {
 }
 
 export function makeCursor(binding: CursorBinding, offset: number): string {
-  return encodeCursor({ binding, offset });
+  const payload = Buffer.from(JSON.stringify({ binding, offset }), "utf8").toString("base64url");
+  return `${payload}.${signCursor(payload)}`;
+}
+
+export function continuationAt(binding: CursorBinding, offset: number, total: number): Continuation | undefined {
+  if (offset >= total) return undefined;
+  return { result_id: binding.result_id, cursor: makeCursor(binding, offset), rows_left: total - offset, total };
+}
+
+/** 마지막 페이지는 커서가 빠져 오히려 작아질 수 있으므로 전체가 들어가는지 먼저 본다. */
+export function fittingRowCount(upper: number, fits: (count: number) => boolean, remaining = upper): number {
+  if (upper === 0 || fits(upper)) return upper;
+  let lo = 0;
+  let hi = upper - 1;
+  /** 남은 행 수의 자릿수가 줄면 행을 더 실어도 응답이 작아질 수 있다.
+   * 큰 구간부터 첫 위치를 확인해 같은 자릿수 구간 안에서만 이분 탐색한다. */
+  for (let power = 10; power <= remaining; power *= 10) {
+    const boundary = remaining - power + 1;
+    if (boundary > hi) continue;
+    if (fits(boundary)) {
+      lo = boundary;
+      break;
+    }
+    hi = boundary - 1;
+  }
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (fits(mid)) lo = mid;
+    else hi = mid - 1;
+  }
+  return lo;
 }
 
 /** 결과에서 행 배열을 찾아낸다. 없으면 예산을 줄일 대상이 없다. */
@@ -158,6 +203,9 @@ export interface ApplyBudgetInput {
   privacyApplied:  boolean;
   /** 명시적 투영으로 빠진 행이 있는지 */
   projectionOmitted: number;
+  rawOmitted?: boolean;
+  /** 페이지를 보관할 수 없을 때 응답에 실을 사유 */
+  continuationUnavailable?: string;
   /**
    * 최종 payload 크기를 재는 방법. 엔진이 이긴다.
    * 값만 재면 표면(review, 실패, raw, 누락 내역)이 빠져 실제 응답이 상한을 넘고도 budget_met 이 참이 된다.
@@ -166,18 +214,19 @@ export interface ApplyBudgetInput {
   measure:        (value: unknown, surface: Record<string, unknown>) => number;
 }
 
-/**
- * 결과를 예산 안에 넣는다.
- *
- * 순서는 고정이적이다: 필수 필드 검증 → 행 수를 줄이며 실제 직렬화로 매번 잰다 →
- * 표면(누락 내역·진행 정보)까지 붙인 뒤 최종 크기를 다시 확인한다.
- * 마지막 검사를 빠뜨리면 "본문만 예산 안에 들었다"고 잘못 말하게 된다.
- */
+/** 필수 필드를 확인하고 누락 내역과 진행 정보를 포함해 예산 안에 들어갈 행 수를 고른다. */
 export function applyBudget(input: ApplyBudgetInput): BudgetOutcome {
   const tokenizer = (input.budget.tokenizer ?? "parism/approx") as TokenizerId;
   const mode: OverflowMode = input.budget.overflow ?? "page";
   const required = input.budget.required_fields ?? [];
   const omissions: Omission[] = [];
+  if (input.rawOmitted) omissions.push({ stage: "budget", reason: "Raw output omitted to fit the token budget" });
+  if (input.projectionOmitted > 0) {
+    omissions.push({
+      stage: "projection", reason: `${input.projectionOmitted} row(s) were removed by filtering or limiting the result`,
+      rows_omitted: input.projectionOmitted,
+    });
+  }
 
   const report: BudgetReport = {
     requested:         { max_tokens: input.budget.max_tokens, tokenizer },
@@ -193,23 +242,40 @@ export function applyBudget(input: ApplyBudgetInput): BudgetOutcome {
   const measure = (candidate: unknown, surface: Record<string, unknown> = {}): number =>
     input.measure(candidate, surface);
 
+  const overflow = (total?: number): BudgetOutcome => {
+    const reason = mode === "error"
+      ? `result exceeds ${input.budget.max_tokens} tokens and overflow=error was requested`
+      : total
+        ? "no row fits the budget including metadata and any raw output. Increase max_tokens."
+        : "The result and response metadata exceed the budget. Increase max_tokens.";
+    omissions.unshift({
+      stage: "budget", reason,
+      ...(total !== undefined && { rows_total: total, rows_returned: 0, rows_omitted: total }),
+      next_cursor: null,
+    });
+    report.budget_met = false;
+    report.measured_tokens = measure(null, { omission: omissions });
+    return { error: "budget_exceeded", value: null, report, omissions };
+  };
+
   const found = findRowArray(input.value);
   if (!found) {
     /** 행 배열이 없으면 줄일 수 없다. 그 상태로 크기를 잰다. */
-    report.measured_tokens = measure(input.value);
+    report.measured_tokens = measure(input.value, { omission: omissions });
     report.budget_met = report.measured_tokens <= input.budget.max_tokens;
+    if (!report.budget_met) return overflow();
     return { value: input.value, report, omissions };
   }
 
   const missing = findMissingRequired(found.rows, required, input.identityFields);
   if (missing) {
     /** 필요한 필드가 없으면 성공 결과를 내보내지 않는다. 부분 성공은 조용한 손실이다. */
-    omissions.push({
+    omissions.unshift({
       stage:  "projection",
       reason: `required field '${missing.missing[0]}' is missing from row ${missing.rowIndex}`,
     });
-    report.measured_tokens = measure(input.value);
-    return { value: input.value, report, omissions };
+    report.measured_tokens = measure(null, { omission: omissions });
+    return { error: "required_field_missing", value: null, report, omissions };
   }
 
   const total = found.rows.length;
@@ -233,96 +299,6 @@ export function applyBudget(input: ApplyBudgetInput): BudgetOutcome {
 
   narrow();
 
-  /**
-   * 행 수를 줄이며 매번 '후보 값을 넣은 실제 응답' 크기로 잰다. 추정으로 맞추지 않는다.
-   * 전부 들어가면 탐색이 전체 길이로 수렴하고, 하나도 못 들어가면 0 이 된다.
-   */
-  let lo = 0;
-  let hi = kept.length;
-  while (lo < hi) {
-    const mid       = Math.ceil((lo + hi) / 2);
-    const candidate = replaceRows(input.value, found.key, kept.slice(0, mid));
-    if (measure(candidate) <= input.budget.max_tokens) lo = mid; else hi = mid - 1;
-  }
-
-  /**
-   * 누락 내역과 진행 정보를 표면에 얹으면 크기가 더 늘어난다. 그래서 최종 재검증이 필요하다.
-   * 늘어난 만큼 한 행씩 더 덜어 실제 payload 가 상한 안에 들어갈 때까지 확인한다.
-   * 이 검사를 빠뜨리면 '본문만 예산 안에 들었다'고 잘못 말하게 된다.
-   */
-  const total_ = total;
-  /**
-   * **이분 탐색 결과를 반드시 여기서 쓴다.**
-   *
-   * `lo` 는 탐색이 찾은 답이다. 이걸 버리고 `kept`(전체 행)에서 한 행씩 덜면
-   * 아래 재검증 루프가 O(n) 번 돌고, 매번 payload 전체를 다시 재므로 O(n²) 이 된다.
-   * 실측: 2,000행에서 8초(행 수를 두 배로 하면 네 배가 된다 — 이차임을 확인했다).
-   * 이 줄을 `kept` 로 쓰면 재검증은 표면이 늘어난 만큼 몇 행만 더 덜면 끝난다.
-   */
-  let kept_ = kept.slice(0, lo);
-  for (;;) {
-    const hasMore  = kept_.length < total_;
-    const progress: Record<string, unknown> = hasMore
-      ? { continuation: { result_id: input.resultId, cursor: "", rows_left: total_ - kept_.length, total: total_ } }
-      : {};
-    const surface: Record<string, unknown> = {
-      omission:      [...omissions, ...(hasMore ? [{ stage: "budget", reason: "" }] : [])],
-      ...progress,
-    };
-    const sized = measure(replaceRows(input.value, found.key, kept_, progress), surface);
-    if (sized <= input.budget.max_tokens || kept_.length === 0) {
-      kept = kept_;
-      break;
-    }
-    kept_ = kept_.slice(0, Math.max(0, kept_.length - 1));
-  }
-
-  const hasMore = kept.length < total;
-  const progress: Record<string, unknown> = hasMore
-    ? { continuation: { result_id: input.resultId, cursor: "", rows_left: total - kept.length, total } }
-    : {};
-  const finalTokens = measure(replaceRows(input.value, found.key, kept, progress), {
-    omission: [...omissions, ...(hasMore ? [{ stage: "budget", reason: "" }] : [])],
-    ...progress,
-  });
-
-  if (kept.length < total) {
-    const cursor = makeCursor({ result_id: input.resultId, ...input.binding }, kept.length);
-    (progress.continuation as Continuation).cursor = cursor;
-
-    /**
-     * 한 행도 담지 못했는데 최종 크기가 상한을 넘는다면, 넘은 것은 행이 아니라
-     * 본문 밖 표면(특히 raw 원문)이다. 그 사실을 omission 에 적지 않으면
-     * '0행을 내보내면서 왜 5천 토큰인지' 알 수 없다.
-     */
-    if (kept.length === 0 && finalTokens > input.budget.max_tokens) {
-      omissions.push({
-        stage:  "budget",
-        reason: `no row fits the budget with the required fields; the remaining ${finalTokens} tokens are the response envelope and raw output, not rows`,
-        rows_total: total, rows_returned: 0, rows_omitted: total,
-        next_cursor: cursor,
-      });
-    }
-
-    if (mode === "error") {
-      omissions.push({
-        stage: "budget",
-        reason: `result needs ${total} rows to fit the contract but the budget only holds ${kept.length}; overflow=error was requested`,
-        rows_total: total, rows_returned: kept.length, rows_omitted: total - kept.length,
-        next_cursor: null,
-      });
-      report.measured_tokens = finalTokens;
-      return { value: input.value, report, omissions };
-    }
-
-    omissions.push({
-      stage:  "budget",
-      reason: `${total - kept.length} of ${total} row(s) were left out to fit ${input.budget.max_tokens} tokens`,
-      rows_total: total, rows_returned: kept.length, rows_omitted: total - kept.length,
-      next_cursor: cursor,
-    });
-  }
-
   if (input.captureTruncated) {
     /** 수집 상한에 걸렸으면 전체 행 수를 알지 못한다. 모르는 것을 숫자로 꾸미지 않는다. */
     omissions.push({
@@ -339,22 +315,31 @@ export function applyBudget(input: ApplyBudgetInput): BudgetOutcome {
   if (input.privacyApplied) {
     omissions.push({ stage: "privacy", reason: "values were replaced before counting, so the budget applies to the masked result" });
   }
-  if (input.projectionOmitted > 0) {
-    omissions.push({
-      stage: "projection", reason: `${input.projectionOmitted} row(s) were removed by where/sort/limit before counting`,
-      rows_omitted: input.projectionOmitted,
-    });
-  }
 
-  const finalValue = replaceRows(input.value, found.key, kept, progress);
-  report.measured_tokens = finalTokens;
-  report.budget_met = finalTokens <= input.budget.max_tokens;
+  const binding = { ...input.binding, result_id: input.resultId };
+  const candidate = (count: number) => {
+    const continuation = input.continuationUnavailable ? undefined : continuationAt(binding, count, total);
+    const progress = continuation ? { continuation } : {};
+    const value = replaceRows(input.value, found.key, kept.slice(0, count), progress);
+    const omitted: Omission[] = count < total ? [{
+      stage: "budget",
+      reason: input.continuationUnavailable ?? `${total - count} of ${total} row(s) were left out to fit ${input.budget.max_tokens} tokens`,
+      rows_total: total, rows_returned: count, rows_omitted: total - count,
+      next_cursor: continuation?.cursor ?? null,
+    }, ...omissions] : omissions;
+    const tokens = measure(value, { omission: omitted, ...progress });
+    return { value, tokens, omitted, continuation };
+  };
 
+  const count = mode === "error" ? total : fittingRowCount(total, n => candidate(n).tokens <= input.budget.max_tokens);
+  if (total > 0 && count === 0) return overflow(total);
+  const { value, tokens, omitted, continuation } = candidate(count);
+  if (tokens > input.budget.max_tokens) return overflow(total);
+  report.measured_tokens = tokens;
+  report.budget_met = true;
   return {
-    value:      finalValue,
-    report,
-    omissions,
-    ...(hasMore && { continuation: progress.continuation as Continuation }),
+    value, report, omissions: omitted,
+    ...(continuation && { continuation, continuationRows: kept }),
   };
 }
 

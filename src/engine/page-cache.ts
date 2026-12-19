@@ -1,6 +1,6 @@
 /**
  * run_paged 단일 실행 캐시.
- * 같은 (cmd, args, cwd, includeDiff) 조회의 후속 페이지가 명령을 다시 실행하지 않도록
+ * 명령과 인자, 작업 경로, 환경 대입, 파이프, includeDiff가 같은 후속 페이지에서 재실행을 줄이도록
  * 성공한 첫 실행 결과를 짧게 보관한다. 항목 수와 바이트 합계 모두에 상한을 둔다.
  *
  * 작성자: 최진호
@@ -8,6 +8,16 @@
  */
 
 import type { ResponseEnvelope } from "../types/envelope.js";
+
+/** 페이지 번호와 크기는 전체 출력에서 읽을 범위만 결정한다. */
+export function pageCacheKey(command: {
+  cmd: string; args: string[]; cwd: string; includeDiff: boolean;
+  env?: Record<string, string>; pipeline?: { stages: string[][]; stderr?: string };
+}): string {
+  const { cmd, args, cwd, includeDiff, pipeline } = command;
+  const env = Object.entries(command.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([cmd, args, cwd, includeDiff, pipeline?.stages, pipeline?.stderr, env]);
+}
 
 export interface CachedOutput {
   envelope:  ResponseEnvelope;

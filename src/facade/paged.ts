@@ -11,7 +11,7 @@ import type { ResponseEnvelope }                         from "../types/envelope
 import { execute, truncateUtf8Lines }                    from "../engine/executor.js";
 import { checkGuard, GuardError }                        from "../engine/guard.js";
 import { buildExecArgs }                                 from "../engine/policy.js";
-import type { PageCache }                                from "../engine/page-cache.js";
+import { pageCacheKey, type PageCache }                  from "../engine/page-cache.js";
 import { paginateLines }                                 from "../engine/paginator.js";
 import type { Semaphore }                                from "../engine/semaphore.js";
 import { redact, validatePatterns }                      from "../engine/redactor.js";
@@ -36,12 +36,13 @@ type Resolved = Extract<ReturnType<typeof resolveCommand>, { ok: true }>;
  */
 async function executeOrCached(deps: PagedDeps, resolved: Resolved, page: number, includeDiff: boolean): Promise<{ envelope: ResponseEnvelope; cache: { hit: boolean; age_ms: number } }> {
   const { cmd, args, cwd, pipeline } = resolved;
-  const cacheKey = JSON.stringify([cmd, args, resolveRealCwd(cwd), includeDiff, pipeline?.original ?? null]);
+  const cacheKey = pageCacheKey({ ...resolved, cwd: resolveRealCwd(cwd), includeDiff });
   const cached   = page > 0 ? deps.pageCache.get(cacheKey) : undefined;
   if (cached) return { envelope: cached.envelope, cache: { hit: true, age_ms: Date.now() - cached.createdAt } };
   const executed = await deps.execSlots.run(() => execute(
     cmd, buildExecArgs(cmd, args, deps.config.guard), cwd,
     deps.config.guard.secrets?.env_patterns ?? [], deps.config.guard.timeout_ms, 0, includeDiff,
+    { env: resolved.env },
   ));
   let envelope = attachAvailability(deps.config, { ...executed, args }, cmd, args, cwd);
   if (pipeline) {

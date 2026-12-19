@@ -8,7 +8,7 @@
  * 작성일: 2026-11-11
  */
 
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { execFileSync }                    from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir }                          from "node:os";
@@ -288,6 +288,69 @@ describe("queryResult()", () => {
     const second = await engine.run("ls", { ...NEXT, args: ["-l", work], cwd: work, retain: true });
     expect(engine.queryResult(first.review!.result_id, {})).toMatchObject({ ok: false, reason: "evicted" });
     expect(engine.queryResult(second.review!.result_id, {}).ok).toBe(true);
+  });
+});
+
+describe("결과와 이어 읽기의 보관 기간", () => {
+  let dir: string;
+  beforeAll(() => {
+    dir = path.join(work, "many");
+    mkdirSync(dir);
+    for (let i = 0; i < 80; i++) writeFileSync(path.join(dir, `f${i}.txt`), "x");
+  });
+
+  async function start(engine: ParismEngine, retain = true) {
+    const first = await engine.run("ls", {
+      ...NEXT, args: ["-l"], cwd: dir, retain, format: "json-no-raw", budget: { max_tokens: 2400 },
+    });
+    expect(first.review?.retained).toBe(retain);
+    expect(first.continuation?.result_id).toBe(first.review!.result_id);
+    return first.continuation!;
+  }
+
+  it("호출자가 받은 행을 바꾸어도 같은 커서와 재질의는 원래 행을 돌려준다", async () => {
+    const engine = engineFor();
+    const { result_id, cursor } = await start(engine);
+    const read = () => {
+      const page = engine.fetchResult(result_id, cursor, { max_tokens: 1200 });
+      if (!page.ok) throw new Error(page.message);
+      return (page.value as { entries: { name: string }[] }).entries[0]!;
+    };
+    const row = read();
+    const name = row.name;
+    row.name = "different";
+    expect(read().name).toBe(name);
+    const query = engine.queryResult(result_id, {});
+    if (!query.ok) throw new Error(query.message);
+    for (const item of (query.value as { entries: { name: string }[] }).entries) item.name = "changed";
+    expect(read().name).toBe(name);
+  });
+
+  it.each(["query", "cursor"])("%s를 먼저 읽어도 같은 시점에 만료된다", async first => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const engine = engineFor(c => { c.results = { max_entries: 2, ttl_ms: 150 }; });
+      const { result_id, cursor } = await start(engine);
+      vi.setSystemTime(Date.now() + 200);
+      const query = () => engine.queryResult(result_id, {});
+      const page = () => engine.fetchResult(result_id, cursor);
+      for (const read of first === "query" ? [query, page] : [page, query]) {
+        expect(read()).toMatchObject({ ok: false, reason: "expired" });
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("퇴출된 결과의 커서를 거절하고 페이지 전용 항목에는 재질의와 근거 조회를 허용하지 않는다", async () => {
+    const engine = engineFor(c => { c.results = { max_entries: 1, ttl_ms: 60_000 }; });
+    const first = await start(engine);
+    const second = await start(engine, false);
+    expect(engine.fetchResult(first.result_id, first.cursor)).toMatchObject({ ok: false, reason: "evicted" });
+    expect(engine.queryResult(first.result_id, {})).toMatchObject({ ok: false, reason: "evicted" });
+    expect(engine.fetchResult(second.result_id, second.cursor).ok).toBe(true);
+    expect(engine.queryResult(second.result_id, {})).toMatchObject({ ok: false, reason: "not_retained" });
+    expect(engine.explainResult(second.result_id, "/entries/0")).toMatchObject({ ok: false, reason: "not_retained" });
   });
 });
 
